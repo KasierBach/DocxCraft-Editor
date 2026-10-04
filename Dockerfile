@@ -13,6 +13,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 
 COPY . .
+RUN npm run patch:editor
 RUN npm run db:generate
 RUN npm run build
 

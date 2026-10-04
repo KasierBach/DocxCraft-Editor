@@ -1,4 +1,6 @@
 node_modules
+.superpowers
+.kilo
 dist
 coverage
 test-results

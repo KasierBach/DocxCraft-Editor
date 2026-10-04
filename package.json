@@ -12,7 +12,8 @@
     "dev:web": "vite",
     "dev:api": "tsx watch server/index.ts",
     "server": "tsx server/index.ts",
-    "postinstall": "prisma generate",
+    "postinstall": "prisma generate && npm run patch:editor",
+    "patch:editor": "tsx scripts/patch-editor-shortcuts.ts",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev",
@@ -31,7 +32,7 @@
     "test:e2e": "playwright test && npm run test:e2e:auth",
     "test:e2e:auth": "playwright test --config playwright.auth.config.ts",
     "test:load": "tsx scripts/load-test.ts",
-    "build": "tsc && vite build",
+    "build": "tsc && tsx scripts/build.ts",
     "check:bundle": "tsx scripts/check-bundle.ts",
     "preview": "vite preview"
   },
