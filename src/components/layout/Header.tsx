@@ -395,6 +395,9 @@ function HeaderComponent({
                 role="menu"
                 aria-label="Export"
                 onKeyDown={handleMenuKeyDown}
+                // Safari blurs buttons on mousedown instead of focusing them;
+                // retain menu focus until the action's click is delivered.
+                onMouseDown={(event) => event.preventDefault()}
               >
                 <h4>{t('header.export')}</h4>
                 <button
@@ -468,6 +471,7 @@ function HeaderComponent({
                 role="menu"
                 aria-label="More actions"
                 onKeyDown={handleMenuKeyDown}
+                onMouseDown={(event) => event.preventDefault()}
               >
                 <h4>{t('header.moreActions')}</h4>
                 <button

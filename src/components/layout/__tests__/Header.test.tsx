@@ -187,6 +187,20 @@ describe('Header action menus', () => {
     expect(outside).toHaveFocus();
   });
 
+  it.each(['export', 'utility'])('preserves the %s action until click when Safari would blur its focused menu button on mousedown', async (menu) => {
+    const { user, onDownloadCurrent, onSaveAs } = renderHeader();
+    await user.click(screen.getByRole('button', { name: menu === 'export' ? /^export$/i : /more actions/i }));
+    const item = screen.getByRole('menuitem', { name: menu === 'export' ? /export \.docx/i : /save as copy/i });
+    act(() => item.focus());
+    // Safari does not focus a button on pointer activation. An uncancelled
+    // mousedown blurs the focused menu button to the body before click.
+    if (fireEvent.mouseDown(item)) fireEvent.blur(item, { relatedTarget: null });
+    expect(item).toBeInTheDocument();
+    fireEvent.mouseUp(item);
+    fireEvent.click(item);
+    expect(menu === 'export' ? onDownloadCurrent : onSaveAs).toHaveBeenCalledTimes(1);
+  });
+
   it('opens the export menu, closes it on outside click and escape, and runs export actions', async () => {
     const { onDownloadCurrent, onExportMarkdown, onPrintPDF, user } = renderHeader();
     const exportButton = screen.getByRole('button', { name: /export/i });
