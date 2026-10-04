@@ -1,4 +1,4 @@
-import { readErrorMessage, withRequestTimeout } from './documentApi';
+import { DocumentApiError, readErrorMessage, withRequestTimeout } from './documentApi';
 
 const WORKSPACE_PATH = '/api/workspace';
 
@@ -28,14 +28,14 @@ export type WorkspaceComment = {
 
 async function request<T>(path: string, init?: RequestInit) {
   const response = await fetch(`${WORKSPACE_PATH}${path}`, withRequestTimeout(init));
-  if (!response.ok) throw new Error(await readErrorMessage(response));
+  if (!response.ok) throw new DocumentApiError(await readErrorMessage(response), response.status);
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
 
 async function rootRequest<T>(path: string, init?: RequestInit) {
   const response = await fetch(path, withRequestTimeout(init));
-  if (!response.ok) throw new Error(await readErrorMessage(response));
+  if (!response.ok) throw new DocumentApiError(await readErrorMessage(response), response.status);
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }

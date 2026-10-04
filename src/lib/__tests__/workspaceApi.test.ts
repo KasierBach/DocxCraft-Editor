@@ -1,9 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('../documentApi', () => ({
-  readErrorMessage: vi.fn(async (response: Response) => `status ${response.status}`),
-  withRequestTimeout: (init: RequestInit = {}) => init,
-}));
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DocumentApiError } from '../documentApi';
 
 import {
   addDocumentComment,
@@ -39,6 +35,34 @@ describe('workspaceApi', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubGlobal('fetch', fetchMock);
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each([401, 403, 404, 409, 413, 429, 500])('retains typed HTTP %s in workspace and root requests', async (status) => {
+    for (const call of [listWorkspaceNotifications, listApiTokens]) {
+      fetchMock.mockResolvedValueOnce(jsonResponse({ message: 'Request rejected' }, status));
+      const error = await call().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(DocumentApiError);
+      expect(error).toMatchObject({ status, message: 'Request rejected' });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not replay a token mutation after ambiguous network failure, and admits the next request', async () => {
+    const offline = new TypeError('Failed to fetch');
+    fetchMock.mockRejectedValueOnce(offline).mockResolvedValueOnce(jsonResponse({ id: 't2', token: 'new-token' }));
+    await expect(createApiToken('CLI')).rejects.toBe(offline);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(createApiToken('CLI')).resolves.toMatchObject({ id: 't2' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('rejects malformed JSON instead of returning fabricated data', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{not-json', { headers: { 'content-type': 'application/json' } }));
+    await expect(listApiTokens()).rejects.toMatchObject({ name: 'SyntaxError' });
+    fetchMock.mockResolvedValueOnce(jsonResponse([]));
+    await expect(listApiTokens()).resolves.toEqual([]);
   });
 
   it('covers workspace CRUD, metadata, sharing, notifications, tokens, and AI settings', async () => {
@@ -89,7 +113,7 @@ describe('workspaceApi', () => {
 
   it('reports non-OK responses and parses an SSE stream whose final event has no newline', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ message: 'no access' }, 403));
-    await expect(listWorkspaceNotifications()).rejects.toThrow('status 403');
+    await expect(listWorkspaceNotifications()).rejects.toThrow('no access');
 
     const chunks = [
       'data: {"type":"text","text":"Hello"}\n\n',

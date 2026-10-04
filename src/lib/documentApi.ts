@@ -27,7 +27,11 @@ export function withRequestTimeout(init: RequestInit = {}, timeoutMs = REQUEST_T
     return init;
   }
 
-  return { ...init, signal: AbortSignal.timeout(timeoutMs) };
+  // On older browsers keep explicit cancellation rather than overwrite it
+  // with a deadline the caller cannot stop.
+  if (init.signal && typeof AbortSignal.any !== 'function') return init;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return { ...init, signal: init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal };
 }
 
 function encodeDocumentNameHeader(name: string) {
@@ -143,7 +147,7 @@ export async function loginWithPassphrase(passphrase: string) {
   }));
 
   if (!response.ok) {
-    throw new Error(await readErrorMessage(response));
+    throw new DocumentApiError(await readErrorMessage(response), response.status);
   }
 }
 
@@ -157,14 +161,14 @@ export async function claimInstanceWithPassphrase(passphrase: string) {
   }));
 
   if (!response.ok) {
-    throw new Error(await readErrorMessage(response));
+    throw new DocumentApiError(await readErrorMessage(response), response.status);
   }
 }
 
 export async function logout() {
   const response = await fetch('/api/auth/logout', withRequestTimeout({ method: 'POST' }));
   if (!response.ok) {
-    throw new Error('Sign out failed.');
+    throw new DocumentApiError('Sign out failed.', response.status);
   }
 }
 
@@ -172,7 +176,7 @@ export async function logout() {
 export async function exportAccount() {
   const response = await fetch('/api/account/export', withRequestTimeout());
   if (!response.ok) {
-    throw new Error('Account export failed.');
+    throw new DocumentApiError('Account export failed.', response.status);
   }
   return response.text();
 }
@@ -181,7 +185,7 @@ export async function exportAccount() {
 export async function deleteAccount() {
   const response = await fetch('/api/account', withRequestTimeout({ method: 'DELETE' }));
   if (!response.ok) {
-    throw new Error('Account deletion failed.');
+    throw new DocumentApiError('Account deletion failed.', response.status);
   }
 }
 
@@ -234,7 +238,7 @@ export async function deleteDocument(documentId: string) {
   }));
 
   if (!response.ok) {
-    throw new Error(await readErrorMessage(response));
+    throw new DocumentApiError(await readErrorMessage(response), response.status);
   }
 }
 
@@ -259,7 +263,7 @@ export async function purgeDocument(documentId: string) {
   }));
 
   if (!response.ok) {
-    throw new Error(await readErrorMessage(response));
+    throw new DocumentApiError(await readErrorMessage(response), response.status);
   }
 }
 
@@ -268,7 +272,7 @@ export async function readDocumentContent(documentId: string, options?: ReadDocu
   return dedupeRequest(`read-content-${documentId}-${markOpened}`, async () => {
     const response = await fetch(createContentUrl(documentId, options), withRequestTimeout());
     if (!response.ok) {
-      throw new Error(await readErrorMessage(response));
+      throw new DocumentApiError(await readErrorMessage(response), response.status);
     }
 
     return response.arrayBuffer();
@@ -282,7 +286,7 @@ export async function readDocumentVersionContent(documentId: string, versionId: 
       withRequestTimeout(),
     );
     if (!response.ok) {
-      throw new Error(await readErrorMessage(response));
+      throw new DocumentApiError(await readErrorMessage(response), response.status);
     }
 
     return response.arrayBuffer();

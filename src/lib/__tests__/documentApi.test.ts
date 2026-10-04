@@ -1,16 +1,24 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  claimInstanceWithPassphrase,
+  compareDocumentVersions,
+  deleteAccount,
   deleteDocument,
+  duplicateDocument,
+  exportAccount,
   listDocuments,
   listDocumentVersions,
   listTrash,
+  loginWithPassphrase,
+  logout,
   purgeDocument,
   readDocumentContent,
   readDocumentVersionContent,
   renameDocument,
   restoreDocument,
   saveDocument,
+  withRequestTimeout,
 } from '../documentApi';
 
 // Pins the timeout signal wiring whenever the test environment supports
@@ -23,6 +31,90 @@ const expectedFetchInit =
 describe('documentApi', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([401, 403, 404, 409, 413, 429, 500])('retains machine-readable HTTP %i for save/list/compare contracts', async (status) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ message: 'Denied' }, { status }));
+    for (const action of [listDocuments, () => saveDocument({ name: 'Draft.docx', buffer: new ArrayBuffer(1) }), () => compareDocumentVersions('d1', 'v1', 'v2')]) {
+      await expect(action()).rejects.toMatchObject({ name: 'DocumentApiError', status, message: 'Denied' });
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([401, 403, 404, 409, 413, 429, 500])('retains HTTP %i on binary/auth/account/delete failures without changing existing messages', async (status) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ message: 'Denied' }, { status }));
+    const actions = [
+      { action: () => readDocumentContent('d1'), message: 'Denied' },
+      { action: () => readDocumentVersionContent('d1', 'v1'), message: 'Denied' },
+      { action: () => deleteDocument('d1'), message: 'Denied' },
+      { action: () => purgeDocument('d1'), message: 'Denied' },
+      { action: () => loginWithPassphrase('invalid'), message: 'Denied' },
+      { action: () => claimInstanceWithPassphrase('invalid'), message: 'Denied' },
+      { action: logout, message: 'Sign out failed.' },
+      { action: exportAccount, message: 'Account export failed.' },
+      { action: deleteAccount, message: 'Account deletion failed.' },
+    ];
+    for (const { action, message } of actions) await expect(action()).rejects.toMatchObject({ name: 'DocumentApiError', status, message });
+  });
+
+  it.each(['network', 'abort', 'timeout'] as const)('releases a failed %s GET so the next request can succeed', async (failure) => {
+    const error = failure === 'network' ? new TypeError('Network unavailable') : new DOMException(failure, failure === 'abort' ? 'AbortError' : 'TimeoutError');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(error).mockResolvedValueOnce(Response.json([]));
+    await expect(listDocuments()).rejects.toBe(error);
+    await expect(listDocuments()).resolves.toEqual([]);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('deduplicates identical content GETs and releases the map after reading the response body', async () => {
+    let resolve!: (response: Response) => void;
+    const pending = new Promise<Response>((yes) => { resolve = yes; });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(pending).mockResolvedValueOnce(new Response(new Uint8Array([9])));
+    const first = readDocumentContent('dedupe-id');
+    const second = readDocumentContent('dedupe-id');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    resolve(new Response(new Uint8Array([1, 2])));
+    const buffers = await Promise.all([first, second]);
+    expect(buffers).toEqual([new Uint8Array([1, 2]).buffer, new Uint8Array([1, 2]).buffer]);
+    await expect(readDocumentContent('dedupe-id')).resolves.toEqual(new Uint8Array([9]).buffer);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([saveDocument, () => duplicateDocument('doc-1'), deleteAccount])('does not replay an ambiguous failed mutation %#', async (action) => {
+    const error = new TypeError('Connection lost after submission');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(error);
+    await expect(action({ name: 'Draft.docx', buffer: new ArrayBuffer(1) })).rejects.toBe(error);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['caller', 'timeout'] as const)('combines user cancellation and request deadline: %s wins', (winner) => {
+    const caller = new AbortController();
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    const init = { method: 'POST', body: 'original', signal: caller.signal };
+    const configured = withRequestTimeout(init, 1234);
+    expect(timeout).toHaveBeenCalledWith(1234);
+    expect(configured).toMatchObject({ method: 'POST', body: 'original' });
+    expect(init.signal).toBe(caller.signal);
+    const reason = new DOMException(winner, winner === 'caller' ? 'AbortError' : 'TimeoutError');
+    (winner === 'caller' ? caller : deadline).abort(reason);
+    expect(configured.signal?.aborted).toBe(true);
+    expect(configured.signal?.reason).toBe(reason);
+    expect((winner === 'caller' ? deadline : caller).signal.aborted).toBe(false);
+  });
+
+  it('preserves already canceled input and cancellation on browsers without signal composition', () => {
+    const caller = new AbortController();
+    caller.abort(new DOMException('Already canceled', 'AbortError'));
+    expect(withRequestTimeout({ signal: caller.signal }).signal?.aborted).toBe(true);
+    vi.stubGlobal('AbortSignal', { timeout: () => new AbortController().signal });
+    expect(withRequestTimeout({ signal: caller.signal }).signal).toBe(caller.signal);
+  });
+
+  it('retains init unchanged when browser timeout support is unavailable', () => {
+    vi.stubGlobal('AbortSignal', {});
+    const init = { cache: 'no-store' as const, signal: new AbortController().signal };
+    expect(withRequestTimeout(init)).toBe(init);
   });
 
   it('reports the status of a rejected save so a conflict is detectable without matching text', async () => {
