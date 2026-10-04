@@ -127,8 +127,10 @@ export default function App() {
   const editorRef = useRef<DocxEditorRef>(null);
   const editorHostRef = useRef<HTMLDivElement>(null);
   const refreshTimerRef = useRef<number | null>(null);
-  const ignoreContentChangeUntilRef = useRef(0);
   const lastSelectionStateRef = useRef<SelectionState | null>(null);
+  const sourceEpochRef = useRef(0);
+  const editRevisionRef = useRef(0);
+  const savePendingRef = useRef(false);
   const { isAuthGated, openPage, openLibrary, openSettings, openSignIn, providers, isAnonymous } =
     useAuthGate();
   const { language, t } = useTranslation();
@@ -158,6 +160,9 @@ export default function App() {
   // already holds the previous session's document during the first render.
   const initialOpenDocument = useMemo(() => useAppStore.getState().openDocument, []);
   const [source, setSource] = useState<EditorSource>(() => createSampleSource());
+  // Saving updates library identity, not the mounted SDK's input. Only an
+  // explicit load replaces that input; otherwise it would reparse older bytes.
+  const [editorInput, setEditorInput] = useState(source);
   const [editorKey, setEditorKey] = useState(0);
   const [pendingDeepLinkParaId, setPendingDeepLinkParaId] = useState<string | null>(
     initialDeepLink.paraId,
@@ -178,6 +183,8 @@ export default function App() {
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const hasHandledInitialDeepLink = useRef(false);
+
+  useEffect(() => () => { sourceEpochRef.current += 1; }, []);
 
   // Use toast manager hook
   const { toasts, pushToast, dismissToast } = useToastManager();
@@ -233,7 +240,8 @@ export default function App() {
 
   const getEditorBuffer = useCallback(async () => {
     try {
-      return (await editorRef.current?.save()) ?? null;
+      const buffer = await editorRef.current?.save();
+      return buffer?.byteLength ? buffer : null;
     } catch {
       return null;
     }
@@ -380,8 +388,9 @@ export default function App() {
 
   const loadEditorSource = useCallback(
     (nextSource: EditorSource) => {
-      ignoreContentChangeUntilRef.current = Date.now() + 800;
+      sourceEpochRef.current += 1;
       setSource(nextSource);
+      setEditorInput(nextSource);
       setEditorKey((value) => value + 1);
       setIsDirty(false);
       resetFilters();
@@ -418,10 +427,10 @@ export default function App() {
     loadEditorSource(createSampleSource());
     setCurrentDraft({ name: SAMPLE_DOCUMENT_NAME, documentId: null });
     setPendingDeepLinkParaId(initialDeepLink.source === 'sample' ? initialDeepLink.paraId : null);
-    discardRecovery();
+    void discardRecovery({ sourceKind: source.kind, documentId: currentDocumentId, documentName });
     setStatusMessage(t('app.sampleReloaded'));
     pushToast('info', t('app.sampleReloaded'));
-  }, [confirmDiscardChanges, discardRecovery, initialDeepLink.paraId, initialDeepLink.source, loadEditorSource, pushToast, setCurrentDraft, t]);
+  }, [confirmDiscardChanges, currentDocumentId, discardRecovery, documentName, initialDeepLink.paraId, initialDeepLink.source, loadEditorSource, pushToast, setCurrentDraft, source.kind, t]);
 
   const restoreRecoverySnapshot = useCallback(
     (snapshot: RecoverySnapshot) => {
@@ -606,6 +615,7 @@ export default function App() {
   const handleDocumentNameChange = useCallback(
     (name: string) => {
       if (name !== documentName) {
+        editRevisionRef.current += 1;
         setIsDirty(true);
         setStatusMessage(t('app.unsavedChanges'));
       }
@@ -720,39 +730,46 @@ export default function App() {
    * drift. Deliberately silent: autosave calls it every few seconds.
    */
   const applySavedDocument = useCallback(
-    (savedDocument: { id: string; name: string }, buffer: ArrayBuffer) => {
-      if (source.kind !== 'saved-document') {
-        rememberSavedSource(savedDocument.id, savedDocument.name, buffer);
-      }
-
-      discardRecovery();
-      setIsDirty(false);
+    (savedDocument: { id: string; name: string }, buffer: ArrayBuffer, sourceEpoch: number, editRevision: number) => {
+      if (sourceEpoch !== sourceEpochRef.current) return;
       setLastSavedAt(new Date().toISOString());
+      rememberSavedSource(savedDocument.id, savedDocument.name, buffer);
+      // The server acknowledged the exported bytes, not edits made since
+      // export began. Keep those edits and their recovery snapshot intact.
+      if (editRevision !== editRevisionRef.current) return;
+      void discardRecovery({ sourceKind: source.kind, documentId: currentDocumentId, documentName });
+      setIsDirty(false);
     },
-    [discardRecovery, rememberSavedSource, source.kind],
+    [currentDocumentId, discardRecovery, documentName, rememberSavedSource, source.kind],
   );
 
   const handleSaveDocument = useCallback(async () => {
-    if (isSaving) return;
+    if (isSaving || savePendingRef.current) return;
+    savePendingRef.current = true;
+    const sourceEpoch = sourceEpochRef.current;
+    const editRevision = editRevisionRef.current;
 
-    const buffer = await getEditorBuffer();
-    if (!buffer) {
-      setStatusMessage(t('app.saveFailed'));
-      pushToast('error', t('app.noBuffer'));
-      return;
+    try {
+      const buffer = await getEditorBuffer();
+      if (sourceEpoch !== sourceEpochRef.current) return;
+      if (!buffer) {
+        setStatusMessage(t('app.saveFailed'));
+        pushToast('error', t('app.noBuffer'));
+        return;
+      }
+
+      const savedDocument = await runCommand('app.commandSave', () => saveCurrentDocument(buffer), {
+        successMessage: (result) =>
+          source.kind === 'saved-document'
+            ? t('app.savedChanges', { name: result.name })
+            : t('app.savedToLibrary', { name: result.name }),
+      });
+      if (!savedDocument) return;
+
+      applySavedDocument(savedDocument, buffer, sourceEpoch, editRevision);
+    } finally {
+      savePendingRef.current = false;
     }
-
-    const savedDocument = await runCommand('app.commandSave', () => saveCurrentDocument(buffer), {
-      successMessage: (result) =>
-        source.kind === 'saved-document'
-          ? t('app.savedChanges', { name: result.name })
-          : t('app.savedToLibrary', { name: result.name }),
-    });
-    if (!savedDocument) {
-      return;
-    }
-
-    applySavedDocument(savedDocument, buffer);
   }, [
     applySavedDocument,
     getEditorBuffer,
@@ -768,17 +785,24 @@ export default function App() {
    * reported through the status bar and the library's error state.
    */
   const handleAutosave = useCallback(async () => {
-    if (isSaving) return;
-
-    const buffer = await getEditorBuffer();
-    if (!buffer) return;
+    if (isSaving || savePendingRef.current) return;
+    savePendingRef.current = true;
+    const sourceEpoch = sourceEpochRef.current;
+    const editRevision = editRevisionRef.current;
 
     try {
+      const buffer = await getEditorBuffer();
+      if (!buffer || sourceEpoch !== sourceEpochRef.current) return;
+
       const savedDocument = await saveCurrentDocument(buffer);
-      applySavedDocument(savedDocument, buffer);
-      setStatusMessage(t('app.savedChanges', { name: savedDocument.name }));
+      applySavedDocument(savedDocument, buffer, sourceEpoch, editRevision);
+      if (sourceEpoch === sourceEpochRef.current && editRevision === editRevisionRef.current) {
+        setStatusMessage(t('app.savedChanges', { name: savedDocument.name }));
+      }
     } catch {
-      setStatusMessage(t('app.saveFailed'));
+      if (sourceEpoch === sourceEpochRef.current) setStatusMessage(t('app.saveFailed'));
+    } finally {
+      savePendingRef.current = false;
     }
   }, [applySavedDocument, getEditorBuffer, isSaving, saveCurrentDocument, t]);
 
@@ -792,38 +816,36 @@ export default function App() {
   });
 
   const handleSaveAsDocument = useCallback(async () => {
-    if (isSaving) return;
+    if (isSaving || savePendingRef.current) return;
+    savePendingRef.current = true;
+    const sourceEpoch = sourceEpochRef.current;
+    const editRevision = editRevisionRef.current;
 
-    const buffer = await getEditorBuffer();
-    if (!buffer) {
-      setStatusMessage(t('app.saveAsFailed'));
-      pushToast('error', t('app.noBuffer'));
-      return;
+    try {
+      const buffer = await getEditorBuffer();
+      if (sourceEpoch !== sourceEpochRef.current) return;
+      if (!buffer) {
+        setStatusMessage(t('app.saveAsFailed'));
+        pushToast('error', t('app.noBuffer'));
+        return;
+      }
+
+      const savedDocument = await runCommand(
+        'app.commandSaveAs',
+        () => saveCurrentDocument(buffer, { asNew: true, name: documentName }),
+        { successMessage: (result) => t('app.savedAsNew', { name: result.name }) },
+      );
+      if (!savedDocument) return;
+
+      applySavedDocument(savedDocument, buffer, sourceEpoch, editRevision);
+    } finally {
+      savePendingRef.current = false;
     }
-
-    const savedDocument = await runCommand(
-      'app.commandSaveAs',
-      () => saveCurrentDocument(buffer, { asNew: true, name: documentName }),
-      { successMessage: (result) => t('app.savedAsNew', { name: result.name }) },
-    );
-    if (!savedDocument) {
-      return;
-    }
-
-    loadEditorSource({
-      kind: 'saved-document',
-      name: savedDocument.name,
-      documentId: savedDocument.id,
-      buffer,
-    });
-    discardRecovery();
-    setLastSavedAt(new Date().toISOString());
   }, [
-    discardRecovery,
+    applySavedDocument,
     documentName,
     getEditorBuffer,
     isSaving,
-    loadEditorSource,
     pushToast,
     runCommand,
     saveCurrentDocument,
@@ -894,7 +916,7 @@ export default function App() {
         documentId: reopenedDocument.id,
         buffer: reopenedDocument.buffer,
       });
-      discardRecovery();
+      void discardRecovery({ sourceKind: source.kind, documentId: currentDocumentId, documentName });
       return;
     }
 
@@ -902,13 +924,14 @@ export default function App() {
       ...source,
       buffer: source.buffer.slice(0),
     });
-    discardRecovery();
+    void discardRecovery({ sourceKind: source.kind, documentId: currentDocumentId, documentName });
     setStatusMessage(t('app.reloaded', { name: source.name }));
     pushToast('info', t('app.reloaded', { name: source.name }));
   }, [
     confirmDiscardChanges,
     currentDocumentId,
     discardRecovery,
+    documentName,
     loadBuiltInSample,
     loadEditorSource,
     openSavedDocument,
@@ -1018,6 +1041,8 @@ export default function App() {
   const handleRestoreVersion = useCallback(
     async (documentId: string, versionId: string) => {
       if (!confirmDiscardChanges()) return;
+      const sourceEpoch = sourceEpochRef.current;
+      const editRevision = editRevisionRef.current;
 
       const restored = await runCommand(
         'app.commandRestoreVersion',
@@ -1026,7 +1051,7 @@ export default function App() {
           successMessage: (result) => t('app.restoredVersion', { name: result.document.name }),
         },
       );
-      if (!restored) {
+      if (!restored || sourceEpoch !== sourceEpochRef.current || editRevision !== editRevisionRef.current) {
         return;
       }
 
@@ -1036,7 +1061,7 @@ export default function App() {
         documentId,
         buffer: restored.buffer,
       });
-      discardRecovery();
+      void discardRecovery({ sourceKind: 'saved-document', documentId, documentName: restored.document.name });
     },
     [
       confirmDiscardChanges,
@@ -1252,8 +1277,10 @@ export default function App() {
             <DocxEditor
               key={editorKey}
               ref={editorRef}
-              document={source.kind === 'sample' ? source.document : undefined}
-              documentBuffer={source.kind !== 'sample' ? source.buffer : undefined}
+              document={editorInput.kind === 'sample' ? editorInput.document : undefined}
+              documentBuffer={editorInput.kind !== 'sample' ? editorInput.buffer : undefined}
+              // Parsing can finish after the bounded startup scan has expired.
+              onEditorViewReady={() => scheduleAnchorRefresh()}
               mode={editorMode}
               onModeChange={setEditorMode}
               // The editor's built-in UI follows the active language: English
@@ -1270,6 +1297,7 @@ export default function App() {
                     editorRef={editorRef}
                     documentName={documentName}
                     onDocumentChanged={() => {
+                      editRevisionRef.current += 1;
                       setIsDirty(true);
                       setStatusMessage(t('app.unsavedChanges'));
                       scheduleAnchorRefresh();
@@ -1282,10 +1310,7 @@ export default function App() {
                 ),
               }}
               onChange={() => {
-                if (Date.now() < ignoreContentChangeUntilRef.current) {
-                  return;
-                }
-
+                editRevisionRef.current += 1;
                 setIsDirty(true);
                 setStatusMessage(t('app.unsavedChanges'));
                 scheduleAnchorRefresh();
@@ -1332,7 +1357,7 @@ export default function App() {
             recoverySnapshot={recoverySnapshot}
             mediaItems={mediaItems}
             onRestoreRecovery={handleRestoreRecovery}
-            onDiscardRecovery={discardRecovery}
+            onDiscardRecovery={() => { void discardRecovery(); }}
             onOpenDocument={handleOpenSavedDocument}
             onRenameDocument={handleRenameSavedDocument}
             onDeleteDocument={handleDeleteSavedDocument}

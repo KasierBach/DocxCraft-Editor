@@ -77,6 +77,14 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
   // Ref mirror of isSaving so rapid re-entry is rejected before the next
   // render commits the state update.
   const isSavingRef = useRef(false);
+  const selectionEpochRef = useRef(0);
+  const selectedDocumentIdRef = useRef<string | null>(null);
+  const versionRequestRef = useRef(0);
+
+  useEffect(() => () => {
+    selectionEpochRef.current += 1;
+    versionRequestRef.current += 1;
+  }, []);
 
   const refreshDocuments = useCallback(async () => {
     setIsLoadingDocuments(true);
@@ -96,9 +104,11 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
   }, [api]);
 
   const refreshVersions = useCallback(async (documentId = currentDocumentId) => {
+    const request = ++versionRequestRef.current;
     if (!documentId) {
       setCurrentDocumentVersions([]);
       setVersionError(null);
+      setIsLoadingVersions(false);
       return [];
     }
 
@@ -106,15 +116,19 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
 
     try {
       const versions = await api.listDocumentVersions(documentId);
-      setCurrentDocumentVersions(versions);
-      setVersionError(null);
+      if (request === versionRequestRef.current && documentId === selectedDocumentIdRef.current) {
+        setCurrentDocumentVersions(versions);
+        setVersionError(null);
+      }
       return versions;
     } catch (error) {
       const message = describeCommandError(error, 'Failed to load versions.');
-      setVersionError(message);
+      if (request === versionRequestRef.current && documentId === selectedDocumentIdRef.current) {
+        setVersionError(message);
+      }
       throw error;
     } finally {
-      setIsLoadingVersions(false);
+      if (request === versionRequestRef.current) setIsLoadingVersions(false);
     }
   }, [api, currentDocumentId]);
 
@@ -129,6 +143,9 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
   }, [currentDocumentId, refreshVersions]);
 
   const setCurrentDraft = useCallback(({ name, documentId }: DraftDescriptor) => {
+    selectionEpochRef.current += 1;
+    versionRequestRef.current += 1;
+    selectedDocumentIdRef.current = documentId;
     setDocumentName(name);
     setCurrentDocumentId(documentId);
     setCurrentDocumentRevision(null);
@@ -147,6 +164,7 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
 
       isSavingRef.current = true;
       setIsSaving(true);
+      const selectionEpoch = selectionEpochRef.current;
 
       try {
         const name = options?.name ?? documentName;
@@ -199,16 +217,23 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
           savedDocument = await api.saveDocument({ ...saveInput, revision: freshRevision });
         }
 
-        setCurrentDocumentId(savedDocument.id);
-        setCurrentDocumentRevision(savedDocument.revision ?? null);
-        setDocumentName(savedDocument.name);
-        setLibraryError(null);
-        await refreshDocuments();
-        await refreshVersions(savedDocument.id);
+        if (selectionEpoch === selectionEpochRef.current && selectedDocumentIdRef.current === currentDocumentId) {
+          selectedDocumentIdRef.current = savedDocument.id;
+          setCurrentDocumentId(savedDocument.id);
+          setCurrentDocumentRevision(savedDocument.revision ?? null);
+          setDocumentName((currentName) => currentName === name ? savedDocument.name : currentName);
+          setLibraryError(null);
+        }
+        // The write is already committed. Refresh failures are reported by
+        // their own loaders, not as a failed write that invites another create.
+        await refreshDocuments().catch(() => undefined);
+        if (selectionEpoch === selectionEpochRef.current) {
+          await refreshVersions(savedDocument.id).catch(() => undefined);
+        }
         return savedDocument;
       } catch (error) {
         const message = describeCommandError(error, 'Failed to save document.');
-        setLibraryError(message);
+        if (selectionEpoch === selectionEpochRef.current) setLibraryError(message);
         throw error;
       } finally {
         isSavingRef.current = false;
@@ -228,6 +253,7 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
 
   const openSavedDocument = useCallback(
     async (documentId: string): Promise<OpenedDocument> => {
+      const selectionEpoch = ++selectionEpochRef.current;
       const buffer = await api.readDocumentContent(documentId, { markOpened: true });
       const documents =
         savedDocuments.find((document) => document.id === documentId) === undefined
@@ -235,8 +261,13 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
           : savedDocuments;
       const matchingDocument = documents.find((document) => document.id === documentId) ?? null;
 
+      if (selectionEpoch !== selectionEpochRef.current) {
+        throw new DOMException('A newer document was selected.', 'AbortError');
+      }
+
       const name = matchingDocument?.name ?? FALLBACK_DOCUMENT_NAME;
       const isSameDocument = documentId === currentDocumentId;
+      selectedDocumentIdRef.current = documentId;
       setCurrentDocumentId(documentId);
       setCurrentDocumentRevision(matchingDocument?.revision ?? null);
       setDocumentName(name);
@@ -246,6 +277,10 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
       // the version effect will not re-run; refresh explicitly in that case.
       if (isSameDocument) {
         await refreshVersions(documentId);
+      }
+
+      if (selectionEpoch !== selectionEpochRef.current) {
+        throw new DOMException('A newer document was selected.', 'AbortError');
       }
 
       return {
@@ -309,6 +344,7 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
 
   const restoreDocumentVersion = useCallback(
     async (documentId: string, versionId: string) => {
+      const selectionEpoch = selectionEpochRef.current;
       const buffer = await api.readDocumentVersionContent(documentId, versionId);
       const matchingDocument =
         savedDocuments.find((document) => document.id === documentId) ??
@@ -322,7 +358,7 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
         revision: matchingDocument?.revision,
       });
 
-      if (documentId === currentDocumentId) {
+      if (selectionEpoch === selectionEpochRef.current && documentId === selectedDocumentIdRef.current) {
         setDocumentName(restoredDocument.name);
         setCurrentDocumentRevision(restoredDocument.revision ?? null);
       }
@@ -334,7 +370,7 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
         buffer,
       };
     },
-    [api, currentDocumentId, documentName, refreshDocuments, refreshVersions, savedDocuments],
+    [api, documentName, refreshDocuments, refreshVersions, savedDocuments],
   );
 
   const readSavedDocumentBuffer = useCallback((documentId: string) => {

@@ -21,6 +21,20 @@ function snapshot(overrides: Partial<RecoverySnapshot> = {}): RecoverySnapshot {
   };
 }
 
+// Only IDB's event seam is controlled. Native browser tests exercise storage.
+function idbWriteEvents() {
+  const put = vi.fn();
+  const close = vi.fn();
+  const transaction: Partial<IDBTransaction> = {
+    objectStore: () => ({ put } as unknown as IDBObjectStore),
+  };
+  const database = { transaction: () => transaction, close };
+  const opened = { result: database } as unknown as IDBOpenDBRequest;
+  vi.stubGlobal('indexedDB', { open: () => opened });
+  const open = () => opened.onsuccess?.call(opened, new Event('success'));
+  return { opened, transaction, open, put, close };
+}
+
 describe('recoveryStore', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -240,12 +254,73 @@ describe('recoveryStore', () => {
     expect(stored?.documentName).toBe('Valid.docx');
   });
 
-  it('never rejects when the localStorage fallback is unavailable', async () => {
+  it('rejects a failed fallback write instead of advertising uncommitted recovery', async () => {
     vi.stubGlobal('indexedDB', undefined);
-    vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new DOMException('Quota exceeded', 'QuotaExceededError');
     });
 
-    await expect(saveRecoverySnapshot(snapshot())).resolves.toBeUndefined();
+    await expect(saveRecoverySnapshot(snapshot())).rejects.toMatchObject({ name: 'QuotaExceededError' });
+    expect(await readRecoverySnapshot()).toBeNull();
+  });
+
+  it('does not let cleanup of an old snapshot delete newer bytes for the same document', async () => {
+    const older = snapshot();
+    const newer = snapshot({ savedAt: '2026-05-25T12:00:00.000Z', buffer: new Uint8Array([9]).buffer });
+    await saveRecoverySnapshot(older);
+    await saveRecoverySnapshot(newer);
+    await clearRecoverySnapshot(older);
+    expect((await readRecoverySnapshot())?.buffer).toEqual(new Uint8Array([9]).buffer);
+    await clearRecoverySnapshot(newer);
+    expect(await readRecoverySnapshot()).toBeNull();
+  });
+
+  it('keeps different bytes even when two snapshots share a millisecond timestamp', async () => {
+    const older = snapshot();
+    await saveRecoverySnapshot(snapshot({ buffer: new Uint8Array([9]).buffer }));
+    await clearRecoverySnapshot(older);
+    expect((await readRecoverySnapshot())?.buffer).toEqual(new Uint8Array([9]).buffer);
+  });
+
+  it('clears the last fallback entry durably instead of only clearing hook state', async () => {
+    await saveRecoverySnapshot(snapshot());
+    await clearRecoverySnapshot({ sourceKind: 'saved-document', documentId: 'doc-1', documentName: 'Proposal.docx' });
+    expect(await readRecoverySnapshot()).toBeNull();
+    expect(window.localStorage.getItem('docx-editor/recovery-snapshots')).toBeNull();
+  });
+
+  it('waits for transaction complete before acknowledging an IndexedDB write', async () => {
+    const events = idbWriteEvents();
+    let acknowledged = false;
+    const saved = saveRecoverySnapshot(snapshot()).then(() => { acknowledged = true; });
+    events.open();
+    await Promise.resolve();
+    expect(events.put).toHaveBeenCalledWith(expect.objectContaining({ key: 'saved-document:doc-1', buffer: new Uint8Array([1, 2, 3, 4]).buffer }));
+    expect(acknowledged).toBe(false);
+    events.transaction.oncomplete?.call(events.transaction as IDBTransaction, new Event('complete'));
+    await saved;
+    expect(acknowledged).toBe(true);
+    expect(events.close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['onabort', 'onerror'] as const)('rejects IndexedDB %s and closes the connection', async (event) => {
+    const events = idbWriteEvents();
+    const saved = saveRecoverySnapshot(snapshot());
+    const rejected = expect(saved).rejects.toThrow(/transaction (aborted|failed)/);
+    events.open();
+    await Promise.resolve();
+    events.transaction[event]?.call(events.transaction as IDBTransaction, new Event(event.slice(2)));
+    await rejected;
+    expect(events.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes a late successful connection after a blocked open already rejected', async () => {
+    const events = idbWriteEvents();
+    const rejected = expect(saveRecoverySnapshot(snapshot())).rejects.toThrow(/blocked by another tab/);
+    events.opened.onblocked?.call(events.opened, new Event('blocked') as IDBVersionChangeEvent);
+    await rejected;
+    events.open();
+    expect(events.close).toHaveBeenCalledTimes(1);
+    expect(events.put).not.toHaveBeenCalled();
   });
 });

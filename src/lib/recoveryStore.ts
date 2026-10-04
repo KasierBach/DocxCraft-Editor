@@ -121,18 +121,35 @@ function writeFallbackSnapshots(snapshots: FallbackSnapshot[]) {
   // Serialize each entry exactly once; retries then only re-join shorter
   // slices instead of re-serializing the full multi-megabyte payload.
   const serializedEntries = ordered.map((snapshot) => JSON.stringify(snapshot));
+  if (serializedEntries.length === 0) {
+    window.localStorage.removeItem(FALLBACK_STORAGE_KEY);
+    return;
+  }
 
   // Storage can be full or unavailable (private mode). Drop the oldest
-  // entries until the payload fits, and skip silently when it never does —
-  // the IndexedDB path is the primary recovery mechanism.
+  // entries until the payload fits. Never report success without a write.
+  let lastError: unknown;
   for (let count = Math.min(serializedEntries.length, MAX_FALLBACK_SNAPSHOTS); count > 0; count -= 1) {
     try {
       window.localStorage.setItem(FALLBACK_STORAGE_KEY, `[${serializedEntries.slice(-count).join(',')}]`);
       return;
-    } catch {
+    } catch (error) {
+      if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') throw error;
+      lastError = error;
       // Try again with fewer entries.
     }
   }
+  throw lastError;
+}
+
+type RecoveryClearTarget = RecoverySnapshotIdentity & Partial<Pick<RecoverySnapshot, 'savedAt' | 'buffer'>>;
+
+function matchesRecoverySnapshot(stored: RecoverySnapshot, expected: RecoveryClearTarget) {
+  if (expected.savedAt !== undefined && stored.savedAt !== expected.savedAt) return false;
+  if (!expected.buffer) return true;
+  const actual = new Uint8Array(stored.buffer);
+  const wanted = new Uint8Array(expected.buffer);
+  return actual.length === wanted.length && actual.every((byte, index) => byte === wanted[index]);
 }
 
 function canUseIndexedDb() {
@@ -157,15 +174,21 @@ function transactionComplete(transaction: IDBTransaction) {
 function openRecoveryDatabase() {
   return new Promise<IDBDatabase>((resolve, reject) => {
     const request = window.indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+    let blocked = false;
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(STORE_NAME)) {
         request.result.createObjectStore(STORE_NAME, { keyPath: 'key' });
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      if (blocked) request.result.close();
+      else resolve(request.result);
+    };
     request.onerror = () => reject(request.error ?? new Error('Recovery database failed to open.'));
-    request.onblocked = () =>
+    request.onblocked = () => {
+      blocked = true;
       reject(new Error('Recovery database is blocked by another tab.'));
+    };
   });
 }
 
@@ -270,11 +293,12 @@ export async function saveRecoverySnapshot(snapshot: RecoverySnapshot): Promise<
 }
 
 export async function clearRecoverySnapshot(
-  snapshot?: Pick<RecoverySnapshot, 'sourceKind' | 'documentId' | 'documentName'>,
+  snapshot?: RecoveryClearTarget,
 ): Promise<void> {
   if (typeof window === 'undefined') return;
 
-  if (!snapshot || readLegacySnapshotKey() === snapshotKey(snapshot)) {
+  const legacy = readLegacyFallbackSnapshot();
+  if (!snapshot || (readLegacySnapshotKey() === snapshotKey(snapshot) && legacy && matchesRecoverySnapshot(legacy, snapshot))) {
     try {
       window.localStorage.removeItem(LEGACY_FALLBACK_STORAGE_KEY);
     } catch {
@@ -289,18 +313,31 @@ export async function clearRecoverySnapshot(
     }
 
     const key = snapshotKey(snapshot);
-    writeFallbackSnapshots(readFallbackSnapshots().filter((stored) => stored.key !== key));
+    writeFallbackSnapshots(readFallbackSnapshots().filter((stored) => {
+      if (stored.key !== key) return true;
+      try {
+        return !matchesRecoverySnapshot({ ...stored, buffer: decodeArrayBuffer(stored.bufferBase64) }, snapshot);
+      } catch { return false; }
+    }));
     return;
   }
 
   const database = await openRecoveryDatabase();
   try {
     const transaction = database.transaction(STORE_NAME, 'readwrite');
+    const complete = transactionComplete(transaction);
     const store = transaction.objectStore(STORE_NAME);
-    if (snapshot) store.delete(snapshotKey(snapshot));
+    if (snapshot && (snapshot.savedAt !== undefined || snapshot.buffer)) {
+      // Compare and delete in the same transaction. An old completion must
+      // not remove a newer checkpoint made by this editor or another tab.
+      const read = store.get(snapshotKey(snapshot));
+      read.onsuccess = () => {
+        if (read.result && matchesRecoverySnapshot(read.result, snapshot)) store.delete(snapshotKey(snapshot));
+      };
+    } else if (snapshot) store.delete(snapshotKey(snapshot));
     else store.clear();
-    await transactionComplete(transaction);
+    await complete;
   } finally {
     database.close();
   }
-}
+}

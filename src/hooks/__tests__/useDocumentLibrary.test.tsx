@@ -42,6 +42,13 @@ const EXISTING_VERSIONS: SavedDocumentVersionSummary[] = [
   },
 ];
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
 describe('useDocumentLibrary', () => {
   let api: ReturnType<typeof createApi>;
 
@@ -49,6 +56,130 @@ describe('useDocumentLibrary', () => {
     api = createApi();
     api.listDocuments.mockResolvedValue([EXISTING_DOCUMENT]);
     api.listDocumentVersions.mockResolvedValue(EXISTING_VERSIONS);
+  });
+
+  it('keeps B active when a pending save of A completes', async () => {
+    const other = { ...EXISTING_DOCUMENT, id: 'doc-2', name: 'Other.docx', revision: 8 };
+    const pending = deferred<SavedDocumentSummary>();
+    api.listDocuments.mockResolvedValue([EXISTING_DOCUMENT, other]);
+    api.readDocumentContent.mockResolvedValue(new Uint8Array([2]).buffer);
+    api.saveDocument.mockReturnValue(pending.promise);
+    const { result } = renderHook(() => useDocumentLibrary({ initialDocumentName: 'Draft.docx', api }));
+    await waitFor(() => expect(result.current.isLoadingDocuments).toBe(false));
+    await act(async () => { await result.current.openSavedDocument('doc-1'); });
+    let save!: Promise<SavedDocumentSummary>;
+    act(() => { save = result.current.saveCurrentDocument(new Uint8Array([1]).buffer); });
+    await act(async () => { await result.current.openSavedDocument('doc-2'); });
+    await act(async () => { pending.resolve({ ...EXISTING_DOCUMENT, revision: 2 }); await save; });
+    expect(result.current.currentDocumentId).toBe('doc-2');
+    expect(result.current.documentName).toBe('Other.docx');
+    api.saveDocument.mockResolvedValue({ ...other, revision: 9 });
+    await act(async () => { await result.current.saveCurrentDocument(new Uint8Array([3]).buffer); });
+    expect(api.saveDocument).toHaveBeenLastCalledWith({ id: 'doc-2', name: 'Other.docx', revision: 8, buffer: new Uint8Array([3]).buffer });
+  });
+
+  it('does not let a late open of A replace a newer open of B', async () => {
+    const other = { ...EXISTING_DOCUMENT, id: 'doc-2', name: 'Other.docx' };
+    const pending = deferred<ArrayBuffer>();
+    api.listDocuments.mockResolvedValue([EXISTING_DOCUMENT, other]);
+    api.readDocumentContent.mockImplementation((id) => id === 'doc-1' ? pending.promise : Promise.resolve(new Uint8Array([2]).buffer));
+    const { result } = renderHook(() => useDocumentLibrary({ initialDocumentName: 'Draft.docx', api }));
+    await waitFor(() => expect(result.current.isLoadingDocuments).toBe(false));
+    let open!: Promise<unknown>;
+    act(() => { open = result.current.openSavedDocument('doc-1').catch((error: unknown) => error); });
+    await act(async () => { await result.current.openSavedDocument('doc-2'); });
+    await act(async () => { pending.resolve(new Uint8Array([1]).buffer); await open; });
+    expect(result.current.currentDocumentId).toBe('doc-2');
+    expect(result.current.documentName).toBe('Other.docx');
+  });
+
+  it('does not return stale reopened A after its version refresh settles behind B', async () => {
+    const other = { ...EXISTING_DOCUMENT, id: 'doc-2', name: 'Other.docx' };
+    api.listDocuments.mockResolvedValue([EXISTING_DOCUMENT, other]);
+    api.readDocumentContent.mockImplementation(async (id) => new Uint8Array([id === 'doc-1' ? 1 : 2]).buffer);
+    const { result } = renderHook(() => useDocumentLibrary({ initialDocumentName: 'Draft.docx', api }));
+    await waitFor(() => expect(result.current.isLoadingDocuments).toBe(false));
+    await act(async () => { await result.current.openSavedDocument('doc-1'); });
+    await waitFor(() => expect(result.current.isLoadingVersions).toBe(false));
+    const pendingVersions = deferred<SavedDocumentVersionSummary[]>();
+    api.listDocumentVersions.mockReturnValueOnce(pendingVersions.promise);
+    let reopened!: Promise<unknown>;
+    act(() => { reopened = result.current.openSavedDocument('doc-1').catch((error: unknown) => error); });
+    await waitFor(() => expect(api.listDocumentVersions).toHaveBeenCalledTimes(2));
+    await act(async () => { await result.current.openSavedDocument('doc-2'); });
+    let response: unknown;
+    await act(async () => { pendingVersions.resolve(EXISTING_VERSIONS); response = await reopened; });
+    expect(response).toBeInstanceOf(DOMException);
+    expect(response).toMatchObject({ name: 'AbortError' });
+    expect(result.current.currentDocumentId).toBe('doc-2');
+  });
+
+  it('does not update B name or revision when a pending restore of A completes', async () => {
+    const other = { ...EXISTING_DOCUMENT, id: 'doc-2', name: 'Other.docx', revision: 8 };
+    api.listDocuments.mockResolvedValue([EXISTING_DOCUMENT, other]);
+    api.readDocumentContent.mockResolvedValue(new Uint8Array([2]).buffer);
+    const oldBytes = deferred<ArrayBuffer>();
+    api.readDocumentVersionContent.mockReturnValueOnce(oldBytes.promise);
+    api.saveDocument.mockResolvedValue({ ...EXISTING_DOCUMENT, name: 'Restored A.docx', revision: 2 });
+    const { result } = renderHook(() => useDocumentLibrary({ initialDocumentName: 'Draft.docx', api }));
+    await waitFor(() => expect(result.current.isLoadingDocuments).toBe(false));
+    await act(async () => { await result.current.openSavedDocument('doc-1'); });
+    let restore!: ReturnType<typeof result.current.restoreDocumentVersion>;
+    act(() => { restore = result.current.restoreDocumentVersion('doc-1', 'ver-1'); });
+    await act(async () => { await result.current.openSavedDocument('doc-2'); });
+    await act(async () => { oldBytes.resolve(new Uint8Array([1]).buffer); await restore; });
+    expect(result.current.currentDocumentId).toBe('doc-2');
+    expect(result.current.documentName).toBe('Other.docx');
+    api.saveDocument.mockResolvedValue({ ...other, revision: 9 });
+    await act(async () => { await result.current.saveCurrentDocument(new Uint8Array([3]).buffer); });
+    expect(api.saveDocument).toHaveBeenLastCalledWith({ id: 'doc-2', name: 'Other.docx', revision: 8, buffer: new Uint8Array([3]).buffer });
+  });
+
+  it.each(['success', 'failure'] as const)('ignores a stale version %s after selecting B', async (outcome) => {
+    const pending = deferred<SavedDocumentVersionSummary[]>();
+    const versionsB = [{ ...EXISTING_VERSIONS[0]!, id: 'ver-b', documentId: 'doc-2' }];
+    api.listDocumentVersions.mockImplementation((id) => id === 'doc-1' ? pending.promise : Promise.resolve(versionsB));
+    const { result } = renderHook(() => useDocumentLibrary({ initialDocumentName: 'Draft.docx', api }));
+    act(() => { result.current.setCurrentDraft({ name: 'A.docx', documentId: 'doc-1' }); });
+    await waitFor(() => expect(api.listDocumentVersions).toHaveBeenCalledWith('doc-1'));
+    act(() => { result.current.setCurrentDraft({ name: 'B.docx', documentId: 'doc-2' }); });
+    await waitFor(() => expect(result.current.currentDocumentVersions).toEqual(versionsB));
+    await act(async () => {
+      if (outcome === 'success') pending.resolve(EXISTING_VERSIONS);
+      else pending.reject(new Error('A versions failed'));
+      await pending.promise.catch(() => undefined);
+    });
+    expect(result.current.currentDocumentVersions).toEqual(versionsB);
+    expect(result.current.versionError).toBeNull();
+    expect(result.current.isLoadingVersions).toBe(false);
+  });
+
+  it('returns a committed create even when the subsequent library refresh fails', async () => {
+    const created = { ...EXISTING_DOCUMENT, id: 'created', name: 'Draft.docx', revision: 1 };
+    api.saveDocument.mockResolvedValue(created);
+    const { result } = renderHook(() => useDocumentLibrary({ initialDocumentName: 'Draft.docx', api }));
+    await waitFor(() => expect(result.current.isLoadingDocuments).toBe(false));
+    api.listDocuments.mockRejectedValue(new Error('List unavailable'));
+    await act(async () => { await expect(result.current.saveCurrentDocument(new Uint8Array([1]).buffer)).resolves.toEqual(created); });
+    expect(result.current.currentDocumentId).toBe('created');
+    expect(result.current.libraryError).toBe('List unavailable');
+    expect(result.current.isSaving).toBe(false);
+    api.listDocuments.mockResolvedValue([created]);
+    await act(async () => { await result.current.saveCurrentDocument(new Uint8Array([2]).buffer); });
+    expect(api.saveDocument).toHaveBeenLastCalledWith({ id: 'created', name: 'Draft.docx', revision: 1, buffer: new Uint8Array([2]).buffer });
+  });
+
+  it('stops after one conflict retry and preserves the active document on failure', async () => {
+    api.listDocuments.mockResolvedValue([{ ...EXISTING_DOCUMENT, revision: 3 }]);
+    api.saveDocument.mockRejectedValue(Object.assign(new Error('Changed again'), { status: 409 }));
+    const { result } = renderHook(() => useDocumentLibrary({ initialDocumentName: 'Draft.docx', api }));
+    await waitFor(() => expect(result.current.isLoadingDocuments).toBe(false));
+    act(() => { result.current.setCurrentDraft({ name: 'Proposal.docx', documentId: 'doc-1' }); });
+    await act(async () => { await expect(result.current.saveCurrentDocument(new Uint8Array([1]).buffer)).rejects.toThrow('Changed again'); });
+    expect(api.saveDocument).toHaveBeenCalledTimes(2);
+    expect(result.current.currentDocumentId).toBe('doc-1');
+    expect(result.current.libraryError).toBe('Changed again');
+    expect(result.current.isSaving).toBe(false);
   });
 
   it('loads saved documents on mount', async () => {
