@@ -220,7 +220,7 @@ export class FileDocumentStore implements DocumentStorePort {
       await this.writeDocumentFile(id, versionId, buffer);
       await this.pruneVersions(index, id);
       await this.writeIndex(index);
-      return this.toPublicDocumentSummary(updatedDocument);
+      return this.toPublicDocumentSummary(this.getStoredDocumentOrThrow(index, id));
     });
   }
 
@@ -491,7 +491,11 @@ export class FileDocumentStore implements DocumentStorePort {
 
     await this.writeIndex(index);
     for (const version of removed) {
-      await rm(this.documentVersionPath(documentId, version.id), { force: true });
+      try {
+        await rm(this.documentVersionPath(documentId, version.id), { force: true });
+      } catch (error) {
+        console.warn('Could not remove an obsolete document version.', error);
+      }
     }
   }
 

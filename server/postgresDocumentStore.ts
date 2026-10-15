@@ -231,8 +231,9 @@ export class PostgresDocumentStore implements DocumentStorePort {
     const searchText = await extractDocxText(buffer).catch(() => '');
 
     await this.blobs.put(storageKey, buffer);
+    let saved: { summary: SavedDocumentSummary; removedKeys: string[] };
     try {
-      const { summary, removedKeys } = await this.prisma.$transaction(async (tx) => {
+      saved = await this.prisma.$transaction(async (tx) => {
         const current = await this.requireDocument(tx, id);
         if (expectedRevision !== undefined && current.revision !== expectedRevision) {
           throw new DocumentConflictError();
@@ -267,16 +268,18 @@ export class PostgresDocumentStore implements DocumentStorePort {
           throw new DocumentConflictError();
         }
 
+        const removedKeys = await this.pruneVersions(tx, id);
         const row = await this.requireDocument(tx, id);
-        return { summary: toDocumentSummary(row), removedKeys: await this.pruneVersions(tx, id) };
+        return { summary: toDocumentSummary(row), removedKeys };
       });
-
-      await this.deleteBlobs(removedKeys);
-      return summary;
     } catch (error) {
       await this.blobs.delete(storageKey);
       throw error;
     }
+
+    // A pruning failure must not roll back bytes referenced by a committed row.
+    await this.deleteBlobs(saved.removedKeys);
+    return saved.summary;
   }
 
   async renameDocument(id: string, { name, onPreviousName }: RenameDocumentInput) {
@@ -432,7 +435,11 @@ export class PostgresDocumentStore implements DocumentStorePort {
 
   private async deleteBlobs(keys: string[]) {
     for (const key of keys) {
-      await this.blobs.delete(key);
+      try {
+        await this.blobs.delete(key);
+      } catch (error) {
+        console.warn('Could not remove an obsolete document blob.', error);
+      }
     }
   }
 

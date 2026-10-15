@@ -1,4 +1,5 @@
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 /**
@@ -58,7 +59,18 @@ export class DiskBlobStorage implements BlobStoragePort {
   async put(key: string, contents: Uint8Array) {
     const path = this.resolve(key);
     await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, contents);
+    const temporaryPath = `${path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporaryPath, contents);
+      await rename(temporaryPath, path);
+    } catch (error) {
+      try {
+        await rm(temporaryPath, { force: true });
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'Blob write and temporary cleanup failed.', { cause: cleanupError });
+      }
+      throw error;
+    }
   }
 
   async get(key: string) {
