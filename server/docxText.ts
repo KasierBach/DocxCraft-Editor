@@ -1,9 +1,9 @@
-import JSZip from 'jszip';
+import { readDocxEntry } from './docxValidation.ts';
 
 /** Extracts searchable body text without turning the DOCX into a second document model. */
 export async function extractDocxText(buffer: Uint8Array) {
-  const zip = await JSZip.loadAsync(buffer);
-  const documentXml = await zip.file('word/document.xml')?.async('text');
+  const bytes = await readDocxEntry(buffer, 'word/document.xml');
+  const documentXml = bytes ? new TextDecoder().decode(bytes) : '';
   if (!documentXml) return '';
 
   return documentXml

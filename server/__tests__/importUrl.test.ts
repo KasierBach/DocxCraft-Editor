@@ -127,6 +127,18 @@ describe('URL import security boundary', () => {
     expect(addresses).toEqual([{ address: '93.184.216.34', family: 4 }]);
   });
 
+  it('does not persist a header-substituted import and releases admission for the next valid document', async () => {
+    const good = Buffer.from(payload);
+    payload.writeUInt16LE(8, 8); // Local DEFLATE versus central STORE.
+    expect((await importUrl()).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/documents' })).json()).toEqual([]);
+    payload = good;
+    const accepted = await importUrl();
+    expect(accepted.statusCode).toBe(201);
+    expect((await app.inject({ method: 'GET', url: '/api/documents' })).json()).toHaveLength(1);
+    expect((await app.inject({ method: 'GET', url: `/api/documents/${accepted.json().id}/versions` })).json()).toHaveLength(1);
+  });
+
   it.each(['valid', 'wrong-host', 'untrusted', 'upgrade'] as const)(
     'uses native HTTPS hostname verification and settles upstream lifecycle (%s)', async (mode) => {
       const nativeHttps = await vi.importActual<typeof import('node:https')>('node:https');

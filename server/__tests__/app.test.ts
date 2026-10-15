@@ -44,6 +44,32 @@ describe('buildDocumentApiApp', () => {
     return app;
   }
 
+  it('rejects local-header substitution without creating or updating document/version state', async () => {
+    const app = await createApp();
+    const good = await docxPayload([1, 2, 3]);
+    const bad = Buffer.from(good);
+    bad.writeUInt16LE(8, 8); // Local DEFLATE claim, central STORE claim.
+    const headers = { 'content-type': 'application/octet-stream', 'x-document-name': 'safe.docx' };
+    try {
+      const rejectedCreate = await app.inject({ method: 'POST', url: '/api/documents', headers, payload: bad });
+      expect(rejectedCreate.statusCode).toBe(400);
+      expect((await app.inject({ method: 'GET', url: '/api/documents' })).json()).toEqual([]);
+      const created = await app.inject({ method: 'POST', url: '/api/documents', headers, payload: good });
+      expect(created.statusCode).toBe(201);
+      const id = created.json<{ id: string }>().id;
+      const before = (await app.inject({ method: 'GET', url: '/api/documents' })).json();
+      const versions = (await app.inject({ method: 'GET', url: `/api/documents/${id}/versions` })).json();
+      const rejectedUpdate = await app.inject({ method: 'PUT', url: `/api/documents/${id}`, headers, payload: bad });
+      expect(rejectedUpdate.statusCode).toBe(400);
+      expect((await app.inject({ method: 'GET', url: '/api/documents' })).json()).toEqual(before);
+      expect((await app.inject({ method: 'GET', url: `/api/documents/${id}/versions` })).json()).toEqual(versions);
+      const content = await app.inject({ method: 'GET', url: `/api/documents/${id}/content?markOpened=false` });
+      expect(content.rawPayload).toEqual(good);
+    } finally {
+      await app.close();
+    }
+  });
+
   describe('passphrase auth', () => {
     async function createAuthApp() {
       const storageDirectory = await mkdtemp(path.join(tmpdir(), 'docx-editor-auth-'));

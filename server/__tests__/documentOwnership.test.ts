@@ -5,10 +5,12 @@ import { join } from 'node:path';
 
 import { PrismaPg } from '@prisma/adapter-pg';
 import type { FastifyInstance } from 'fastify';
+import JSZip from 'jszip';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { AccountService } from '../accountService.ts';
 import { buildDocumentApiApp } from '../app.ts';
+import { AuditService } from '../audit.ts';
 import type { OAuthProvider } from '../auth/providers.ts';
 import { DiskBlobStorage } from '../blobStorage.ts';
 import { PrismaClient } from '../generated/prisma/client.ts';
@@ -95,6 +97,51 @@ describe.skipIf(!hasDatabase)('document ownership', () => {
   it('requires a session for document access', async () => {
     const response = await app.inject({ method: 'GET', url: '/api/documents' });
     expect(response.statusCode).toBe(401);
+  });
+
+  it('rejects malformed hosted writes without persisting metadata, versions or success audit events', async () => {
+    const guest = await guestSession();
+    const auditedApp = buildDocumentApiApp({
+      store, staticDir: '', rateLimitMaxRequests: false,
+      accounts: {
+        accounts: new AccountService({ prisma }),
+        sessions: new SessionService({ prisma, ttlMs: 60_000 }),
+        providers: [unusedProvider], baseUrl: BASE_URL,
+        audit: new AuditService({ prisma }),
+      },
+    });
+    await auditedApp.ready();
+    const zip = new JSZip();
+    zip.file('[Content_Types].xml', '<Types/>');
+    zip.file('word/document.xml', '<w:p><w:t>Original</w:t></w:p>');
+    const good = await zip.generateAsync({ type: 'nodebuffer' });
+    const bad = Buffer.from(good);
+    bad.writeUInt16LE(8, 8);
+    const headers = { cookie: guest.cookie, origin: BASE_URL, 'content-type': 'application/octet-stream', 'x-document-name': 'Hosted.docx' };
+    const events = () => prisma.auditEvent.findMany({ where: { actorUserId: guest.userId } });
+    try {
+      expect((await auditedApp.inject({ method: 'POST', url: '/api/documents', headers, payload: bad })).statusCode).toBe(400);
+      expect(await prisma.document.count()).toBe(0);
+      expect(await prisma.documentVersion.count()).toBe(0);
+      expect(await events()).toEqual([]);
+      const created = await auditedApp.inject({ method: 'POST', url: '/api/documents', headers, payload: good });
+      expect(created.statusCode).toBe(201);
+      const id = created.json<{ id: string }>().id;
+      const before = await prisma.document.findUniqueOrThrow({ where: { id } });
+      const auditBefore = await events();
+      expect(auditBefore.map((event) => event.action)).toEqual(['document.create']);
+      expect((await auditedApp.inject({ method: 'PUT', url: `/api/documents/${id}`, headers, payload: bad })).statusCode).toBe(400);
+      expect(await prisma.document.findUniqueOrThrow({ where: { id } })).toEqual(before);
+      expect(await prisma.documentVersion.count()).toBe(1);
+      expect(await events()).toEqual(auditBefore);
+      const content = await auditedApp.inject({ method: 'GET', url: `/api/documents/${id}/content?markOpened=false`, headers: { cookie: guest.cookie } });
+      expect(content.rawPayload).toEqual(good);
+      // Positive control proves that the real audit service is wired, not absent.
+      expect((await auditedApp.inject({ method: 'PUT', url: `/api/documents/${id}`, headers, payload: good })).statusCode).toBe(200);
+      expect((await events()).map((event) => event.action).sort()).toEqual(['document.create', 'document.update']);
+    } finally {
+      await auditedApp.close();
+    }
   });
 
   it('isolates each owner’s documents', async () => {
