@@ -1,4 +1,19 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures/documents';
+
+test('saved-document startup renders the intended native body within the original assertion budget', async ({ page, documents }, info) => {
+  const body = 'Startup body is not a filename or built-in sample';
+  const document = await documents.create(documents.name('Startup deadline'), body);
+  const started = performance.now();
+  await page.goto(`/app?source=saved&documentId=${document.id}`);
+  const navigated = performance.now();
+  try {
+    // Do not use the phased functional helper: lazy app/API/SDK startup shares this one budget.
+    await expect(page.locator('.ProseMirror').first()).toContainText(body);
+  } finally {
+    await info.attach('saved-document-startup', { body: JSON.stringify({ navigationMs: navigated - started, afterNavigationMs: performance.now() - navigated }), contentType: 'application/json' });
+  }
+  await expect(page.getByRole('textbox', { name: 'Document name', exact: true })).toHaveValue(document.name);
+});
 
 test('public pages do not fetch private routes until the user opens the editor', async ({ page }) => {
   const privateRequests: string[] = [];

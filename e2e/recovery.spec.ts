@@ -1,11 +1,10 @@
 import JSZip from 'jszip';
-import { createDocxFixture, expect, test } from './fixtures/documents';
+import { createDocxFixture, expect, openSavedDocument, test } from './fixtures/documents';
 
 test('F09: saving B preserves A while its native recovery transaction is pending', async ({ page, documents, request }) => {
   const a = await documents.create(documents.name('Pending recovery A'), 'Original A');
   const b = await documents.create(documents.name('Save recovery B'), 'Original B');
-  await page.goto(`/app?source=saved&documentId=${a.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('Original A');
+  await openSavedDocument(page, a, 'Original A');
   await page.evaluate((id) => {
     const put = IDBObjectStore.prototype.put;
     Object.assign(window, { heldRecoveryWrite: false, releaseRecoveryWrite: false });
@@ -70,8 +69,7 @@ test('F09: saving B preserves A while its native recovery transaction is pending
 
 test('F09: unsaved native IndexedDB bytes survive reload and restore into the real editor', async ({ page, request, documents }) => {
   const document = await documents.create(documents.name('Recovery Reload'), 'Server original');
-  await page.goto(`/app?source=saved&documentId=${document.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('Server original');
+  await openSavedDocument(page, document, 'Server original');
   // Hold automatic server writes so recovery, not autosave, owns this proof.
   await page.route(`**/api/documents/${document.id}`, (route) => route.request().method() === 'PUT'
     ? route.fulfill({ status: 503, json: { error: 'Offline during recovery test' } }) : route.continue());

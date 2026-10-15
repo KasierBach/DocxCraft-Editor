@@ -1,6 +1,43 @@
 import JSZip from 'jszip';
 
-import { createDocxFixture, expect, test, withDocuments } from './fixtures/documents';
+import { createDocxFixture, expect, openSavedDocument, test, withDocuments } from './fixtures/documents';
+
+test('saved-document readiness rejects a different identity even when the native body matches', async ({ page, documents }) => {
+  const document = await documents.create(documents.name('Actual identity'), 'Body alone does not establish identity');
+  await expect(openSavedDocument(page, { ...document, name: 'Not the intended document.docx' }, 'Body alone does not establish identity'))
+    .rejects.toThrow(/toHaveValue/);
+});
+
+test('saved-document readiness rejects failed content instead of accepting the sample', async ({ page, documents }) => {
+  const document = await documents.create(documents.name('Unavailable content'), 'Unavailable intended native body');
+  let entered!: () => void;
+  const requested = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(`**/api/documents/${document.id}/content*`, async (route) => {
+    entered();
+    await held;
+    await route.fulfill({ status: 404, json: { message: 'Document not found.' } });
+  });
+  const rejected = expect(openSavedDocument(page, document, 'Unavailable intended native body')).rejects.toThrow(/toHaveValue/);
+  try {
+    await requested;
+    // Start the toast check at the injected failure, not during cold navigation.
+    const alert = expect(page.getByRole('alert').filter({ hasText: 'Document not found.' })).toBeVisible();
+    release();
+    await Promise.all([rejected, alert]);
+    await expect(page.locator('.ProseMirror').first()).not.toContainText('Unavailable intended native body');
+  } finally { release(); }
+});
+
+test('saved-document readiness rejects another body when two documents have the same name', async ({ page, documents }) => {
+  const name = documents.name('Readiness same-name');
+  const first = await documents.create(name, 'Intended document A body');
+  await documents.create(name, 'Other document B body');
+  await expect(openSavedDocument(page, first, 'Other document B body')).rejects.toThrow(/toContainText/);
+  await expect(page.getByRole('textbox', { name: 'Document name', exact: true })).toHaveValue(name);
+  await expect(page.locator('.ProseMirror').first()).toContainText('Intended document A body');
+});
 
 test('DOCX fixture preserves XML-like Vietnamese text without creating markup', async () => {
   const zip = await JSZip.loadAsync(await createDocxFixture('Điểm <7 & "đạt">'));
@@ -38,13 +75,8 @@ test('same-name documents do not cross-select', async ({ page, documents }) => {
   const name = documents.name('same-name');
   const first = await documents.create(name, 'Only document A');
   const second = await documents.create(name, 'Only document B');
-  await page.goto(`/app?source=saved&documentId=${second.id}`);
-  // Vite's cold module load is separate from the document selection contract.
-  await expect(page.getByRole('heading', { name: 'DOCX Workspace', exact: true })).toBeVisible();
-  await expect(page.locator('.editor-panel')).toContainText('Only document B');
+  await openSavedDocument(page, second, 'Only document B');
   await expect(page.locator('.editor-panel')).not.toContainText('Only document A');
-  await page.goto(`/app?source=saved&documentId=${first.id}`);
-  await expect(page.getByRole('heading', { name: 'DOCX Workspace', exact: true })).toBeVisible();
-  await expect(page.locator('.editor-panel')).toContainText('Only document A');
+  await openSavedDocument(page, first, 'Only document A');
   await expect(page.locator('.editor-panel')).not.toContainText('Only document B');
 });

@@ -1,9 +1,16 @@
 import { randomUUID } from 'node:crypto';
 
-import { expect, test as base, type APIRequestContext } from '@playwright/test';
+import { expect, test as base, type APIRequestContext, type Page } from '@playwright/test';
 import JSZip from 'jszip';
 
 const API_BASE = 'http://127.0.0.1:4175';
+
+export async function openSavedDocument(page: Page, document: { id: string; name: string }, content: string): Promise<void> {
+  await page.goto(`/app?source=saved&documentId=${document.id}`);
+  // Functional setup has two assertion budgets; startup acceptance is checked separately.
+  await expect(page.getByRole('textbox', { name: 'Document name', exact: true })).toHaveValue(document.name);
+  await expect(page.locator('.ProseMirror').first()).toContainText(content);
+}
 
 export async function createDocxFixture(content: string): Promise<Buffer> {
   const zip = new JSZip();
@@ -31,10 +38,10 @@ type Documents = {
 };
 
 // Also used directly to exercise teardown after a deliberately failed action.
-export async function withDocuments(request: APIRequestContext, use: (documents: Documents) => Promise<void>): Promise<void> {
+export async function withDocuments(request: APIRequestContext, run: (documents: Documents) => Promise<void>): Promise<void> {
   const owned = new Set<string>();
   try {
-    await use({
+    await run({
       create: async (name, content) => {
         const document = await createDocument(request, name, content);
         owned.add(document.id);

@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import JSZip from 'jszip';
-import { createDocxFixture, expect, test } from './fixtures/documents';
+import { createDocxFixture, expect, openSavedDocument, test } from './fixtures/documents';
 
 const API_BASE = 'http://127.0.0.1:4175';
 const TEXT_A = 'Bản lưu A tiếng Việt';
@@ -31,8 +31,7 @@ test('F03: first native edit is dirty and recoverable without an initialization 
   // Readiness can take >800ms on CI; real wall time must not hide this branch.
   await page.addInitScript(() => { const now = Date.now(); Date.now = () => now; });
   const created = await documents.create(documents.name('Immediate Edit'), 'Initial clean document');
-  await page.goto(`/app?source=saved&documentId=${created.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('Initial clean document');
+  await openSavedDocument(page, created, 'Initial clean document');
   await expect(page.getByText('Edited', { exact: true })).not.toBeVisible();
   await page.route(`**/api/documents/${created.id}`, (route) => route.request().method() === 'PUT'
     ? route.fulfill({ status: 503, json: { error: 'Keep edits local for recovery witness' } }) : route.continue());
@@ -52,15 +51,24 @@ test('F03: first native edit is dirty and recoverable without an initialization 
 
 test('F06: editing during a pending save keeps newer SDK content, dirty state and native recovery', async ({ page, request, documents }) => {
   const created = await documents.create(documents.name('Save Ordering'), 'Original document');
-  await page.goto(`/app?source=saved&documentId=${created.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('Original document');
+  await openSavedDocument(page, created, 'Original document');
   await replaceText(page, TEXT_A);
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   let entered!: () => void;
   const received = new Promise<void>((resolve) => { entered = resolve; });
+  let enteredNext!: () => void;
+  const nextReceived = new Promise<void>((resolve) => { enteredNext = resolve; });
+  let releaseNext!: () => void;
+  const nextHeld = new Promise<void>((resolve) => { releaseNext = resolve; });
+  let writes = 0;
   await page.route(`**/api/documents/${created.id}`, async (route) => {
     if (route.request().method() !== 'PUT') return route.continue();
+    // Acknowledging A must not let an overlapping autosave persist B first.
+    if (++writes > 1) {
+      enteredNext();
+      await nextHeld;
+    }
     const response = await route.fetch();
     expect(response.status()).toBe(200);
     entered();
@@ -94,13 +102,17 @@ test('F06: editing during a pending save keeps newer SDK content, dirty state an
       const draft = drafts.find((candidate) => candidate.id === created.id);
       return draft ? documentXml(Buffer.from(draft.bytes)) : '';
     })).toContain(TEXT_B);
+    const acknowledged = expect(page.locator('.app-toast--success').filter({ hasText: created.name })).toBeVisible();
     release();
-    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+    await acknowledged;
+    await page.keyboard.press('ControlOrMeta+s');
+    await nextReceived;
+    const beforeB = await request.get(`${API_BASE}/api/documents/${created.id}/content`);
+    expect(await documentXml(await beforeB.body())).toContain(TEXT_A);
     await expect(page.getByText('Edited', { exact: true })).toBeVisible();
     await expect(page.locator('.ProseMirror').first()).toContainText(TEXT_B);
-    await page.unroute(`**/api/documents/${created.id}`);
     const saved = page.waitForResponse((response) => response.url().endsWith(`/api/documents/${created.id}`) && response.request().method() === 'PUT');
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    releaseNext();
     expect((await saved).status()).toBe(200);
     await expect(page.getByText('Edited', { exact: true })).not.toBeVisible();
     const persistedB = await request.get(`${API_BASE}/api/documents/${created.id}/content`);
@@ -108,14 +120,13 @@ test('F06: editing during a pending save keeps newer SDK content, dirty state an
     await page.reload();
     await expect(page.getByRole('heading', { name: 'DOCX Workspace' })).toBeVisible();
     await expect(page.locator('.editor-panel')).toContainText(TEXT_B);
-  } finally { release(); }
+  } finally { release(); releaseNext(); }
 });
 
 test('F07: a late saved response for A does not change the active SDK document B', async ({ page, request, documents }) => {
   const a = await documents.create(documents.name('Pending A'), 'Document A original');
   const b = await documents.create(documents.name('Selected B'), 'Document B stays active');
-  await page.goto(`/app?source=saved&documentId=${a.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('Document A original');
+  await openSavedDocument(page, a, 'Document A original');
   await replaceText(page, TEXT_A);
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
@@ -186,8 +197,7 @@ test('F10: restoring the older version through the sidebar restores exact text a
     data: await createDocxFixture('New conclusion — nội dung khác'),
   });
   expect(updated.status()).toBe(200);
-  await page.goto(`/app?source=saved&documentId=${created.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('New conclusion — nội dung khác');
+  await openSavedDocument(page, created, 'New conclusion — nội dung khác');
   if (test.info().project.name === 'mobile-chromium') await page.getByRole('button', { name: 'Show document details', exact: true }).click();
   const versions = page.locator('.version-history-list .saved-document-card');
   await expect(versions).toHaveCount(2);
@@ -204,9 +214,8 @@ test('F10: restoring the older version through the sidebar restores exact text a
 
 test('F03/F05: Vietnamese typing, native undo/redo and bold formatting persist after save and reload', async ({ page, request, documents }) => {
   const created = await documents.create(documents.name('Typing Format'), 'Original before typing');
-  await page.goto(`/app?source=saved&documentId=${created.id}`);
+  await openSavedDocument(page, created, 'Original before typing');
   const editor = page.locator('.ProseMirror').first();
-  await expect(editor).toContainText('Original before typing');
   await replaceText(page, TEXT_A);
   await page.keyboard.press('ControlOrMeta+z');
   await expect(editor).toContainText('Original before typing');
@@ -229,9 +238,8 @@ test('F03/F05: Vietnamese typing, native undo/redo and bold formatting persist a
 
 test('F05: physical Shift+Z redo restores the typed text in the real SDK editor', async ({ page, documents }) => {
   const created = await documents.create(documents.name('Shift Redo'), 'Before alias undo');
-  await page.goto(`/app?source=saved&documentId=${created.id}`);
+  await openSavedDocument(page, created, 'Before alias undo');
   const editor = page.locator('.ProseMirror').first();
-  await expect(editor).toContainText('Before alias undo');
   await replaceText(page, TEXT_A);
   await page.keyboard.press('ControlOrMeta+z');
   await expect(editor).toContainText('Before alias undo');
@@ -242,9 +250,8 @@ test('F05: physical Shift+Z redo restores the typed text in the real SDK editor'
 
 test('F05: direction chords preserve LTR/RTL and their redo history', async ({ page, documents }) => {
   const created = await documents.create(documents.name('Direction History'), 'Direction stays deliberate');
-  await page.goto(`/app?source=saved&documentId=${created.id}`);
+  await openSavedDocument(page, created, 'Direction stays deliberate');
   const editor = page.locator('.ProseMirror').first();
-  await expect(editor).toContainText('Direction stays deliberate');
   await replaceText(page, TEXT_A);
   const paragraph = editor.locator('p').first();
   await page.keyboard.press('ControlOrMeta+ShiftRight');
@@ -260,8 +267,7 @@ test('F05: direction chords preserve LTR/RTL and their redo history', async ({ p
 
 test('F10: a missing version keeps the active editor and persisted bytes unchanged', async ({ page, request, documents }) => {
   const created = await documents.create(documents.name('Missing Restore'), 'Keep original content');
-  await page.goto(`/app?source=saved&documentId=${created.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('Keep original content');
+  await openSavedDocument(page, created, 'Keep original content');
   if (test.info().project.name === 'mobile-chromium') await page.getByRole('button', { name: 'Show document details', exact: true }).click();
   await page.route(`**/api/documents/${created.id}/versions/*/content`, (route) => route.fulfill({ status: 404, json: { message: 'Version removed during restore.' } }));
   await page.locator('.version-history-list').getByRole('button', { name: /restore version/i }).click();
@@ -275,8 +281,7 @@ test('F10: a missing version keeps the active editor and persisted bytes unchang
 test('F10/F07: a late restore of A does not replace the active editor B', async ({ page, request, documents }) => {
   const a = await documents.create(documents.name('Late Restore A'), 'Restore A only');
   const b = await documents.create(documents.name('Late Restore B'), 'Stay on document B');
-  await page.goto(`/app?source=saved&documentId=${a.id}`);
-  await expect(page.locator('.editor-panel')).toContainText('Restore A only');
+  await openSavedDocument(page, a, 'Restore A only');
   if (test.info().project.name === 'mobile-chromium') await page.getByRole('button', { name: 'Show document details', exact: true }).click();
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
