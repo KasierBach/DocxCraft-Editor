@@ -141,6 +141,7 @@ describe('DiskBlobStorage', () => {
     expect(await fileStore.readDocument(saved.id)).toEqual(Buffer.from(newBytes));
     expect(await fileStore.listDocuments()).toMatchObject([{ id: saved.id, revision: 2, versionCount: 1 }]);
     expect(await fileStore.listDocumentVersions(saved.id)).toHaveLength(1);
-    expect(warning).toHaveBeenCalledWith('Could not remove an obsolete document version.', failure);
+    expect(await originalFs.readFile(oldPath)).toEqual(Buffer.from(oldBytes));
+    expect(warning, JSON.stringify({ oldPath, rmCalls: vi.mocked(fs.rm).mock.calls })).toHaveBeenCalledWith('Could not remove an obsolete document version.', failure);
   });
 });
