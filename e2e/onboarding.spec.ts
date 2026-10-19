@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures/browser';
 
 // This flow must not inherit the ordinary workflows' onboarded storage state.
 test.use({ storageState: { cookies: [], origins: [] } });

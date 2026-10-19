@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 
-import { expect, test as base, type APIRequestContext, type Page } from '@playwright/test';
+import type { APIRequestContext, Page } from '@playwright/test';
 import JSZip from 'jszip';
+
+import { expect, test as base } from './browser';
 
 const API_BASE = 'http://127.0.0.1:4175';
 

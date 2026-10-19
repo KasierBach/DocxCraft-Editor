@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures/browser';
 
 for (const menuName of ['Export', 'More actions']) {
   test(`${menuName} retains the chosen item after late editor focus and allows keyboard exits`, async ({ page }) => {

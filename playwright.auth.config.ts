@@ -20,15 +20,6 @@ export default defineConfig({
     : 'list',
   use: {
     baseURL: 'http://127.0.0.1:5136',
-    storageState: {
-      cookies: [],
-      origins: [
-        {
-          origin: 'http://127.0.0.1:5136',
-          localStorage: [{ name: 'docxcraft:onboarded', value: 'done' }],
-        },
-      ],
-    },
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures/browser';
 import JSZip from 'jszip';
 
 const API_BASE = 'http://127.0.0.1:4175';

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures/browser';
 
 test.beforeEach(() => {
   test.skip(test.info().project.name !== 'chromium', 'Desktop Chromium owns advanced workspace flows.');

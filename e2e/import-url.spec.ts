@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures/browser';
 
 test('unsafe URL imports show an error, keep the form usable and never persist a document', async ({ page, request }) => {
   const before = await (await request.get('/api/documents')).json();
