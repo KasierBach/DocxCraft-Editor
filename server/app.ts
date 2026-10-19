@@ -14,6 +14,7 @@ import fastifyStatic from '@fastify/static';
 import { z } from 'zod';
 
 import { DocumentConflictError, DocumentNotFoundError } from './documentStore.ts';
+import { createDuplicateName } from './documentNaming.ts';
 import { extractDocxText } from './docxText.ts';
 import { reportServerError } from './errorTracking.ts';
 import { validateDocx } from './docxValidation.ts';
@@ -953,8 +954,13 @@ function registerDocumentRoutes(
     const scope = await resolveScope(request, reply, 'editor');
     if (!scope) return reply;
     const { documentId } = parseWithSchema(documentIdParamsSchema, request.params);
-    await assertWithinQuota(scope.store, 0, { countLimit: true });
-    const document = await scope.store.duplicateDocument(documentId);
+    const source = await scope.store.readDocumentRecord(documentId);
+    await assertWithinQuota(scope.store, source.buffer.byteLength, { countLimit: true });
+    // Save the checked snapshot rather than reading a possibly changed source again.
+    const document = await scope.store.saveNewDocument({
+      name: createDuplicateName(source.metadata.name),
+      buffer: source.buffer,
+    });
     await accounts?.audit?.record({
       action: 'document.duplicate',
       actorUserId: scope.userId,

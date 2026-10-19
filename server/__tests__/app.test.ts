@@ -44,6 +44,51 @@ describe('buildDocumentApiApp', () => {
     return app;
   }
 
+  it.each([
+    { headroom: -1, maxDocuments: 2, status: 413 },
+    { headroom: 0, maxDocuments: 2, status: 201 },
+    { headroom: 1, maxDocuments: 2, status: 201 },
+    { headroom: 1, maxDocuments: 1, status: 413 },
+  ])('duplicate enforces byte headroom $headroom and document limit $maxDocuments', async ({ headroom, maxDocuments, status }) => {
+    const storageDirectory = await mkdtemp(path.join(tmpdir(), 'docx-editor-quota-'));
+    tempDirectories.push(storageDirectory);
+    const store = createDocumentStore({ rootDirectory: storageDirectory });
+    const payload = await docxPayload([1, 2, 3]);
+    const app = buildDocumentApiApp({
+      store,
+      quotas: { maxDocuments, maxStorageBytes: payload.byteLength * 2 + headroom },
+    });
+    try {
+      const created = await app.inject({
+        method: 'POST', url: '/api/documents', payload,
+        headers: { 'content-type': 'application/octet-stream', 'x-document-name': 'original.docx' },
+      });
+      expect(created.statusCode).toBe(201);
+      const original = created.json<{ id: string }>();
+      const before = await store.listDocuments();
+      const versions = await store.listDocumentVersions(original.id);
+      const duplicated = await app.inject({ method: 'POST', url: `/api/documents/${original.id}/duplicate` });
+
+      expect(duplicated.statusCode).toBe(status);
+      expect(await store.readDocument(original.id)).toEqual(payload);
+      expect(await store.listDocumentVersions(original.id)).toEqual(versions);
+      if (status === 413) {
+        expect(await store.listDocuments()).toEqual(before);
+        return;
+      }
+
+      const copy = duplicated.json<{ id: string; name: string; sizeInBytes: number }>();
+      expect(copy.id).not.toBe(original.id);
+      expect(copy.name).toBe('original Copy.docx');
+      expect(copy.sizeInBytes).toBe(payload.byteLength);
+      expect(await store.readDocument(copy.id)).toEqual(payload);
+      expect(await store.listDocumentVersions(copy.id)).toHaveLength(1);
+      expect(await store.listDocuments()).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('rejects local-header substitution without creating or updating document/version state', async () => {
     const app = await createApp();
     const good = await docxPayload([1, 2, 3]);
