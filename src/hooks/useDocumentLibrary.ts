@@ -226,10 +226,12 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
         }
         // The write is already committed. Refresh failures are reported by
         // their own loaders, not as a failed write that invites another create.
-        await refreshDocuments().catch(() => undefined);
-        if (selectionEpoch === selectionEpochRef.current) {
-          await refreshVersions(savedDocument.id).catch(() => undefined);
-        }
+        await Promise.all([
+          refreshDocuments().catch(() => undefined),
+          selectionEpoch === selectionEpochRef.current
+            ? refreshVersions(savedDocument.id).catch(() => undefined)
+            : undefined,
+        ]);
         return savedDocument;
       } catch (error) {
         const message = describeCommandError(error, 'Failed to save document.');
@@ -254,11 +256,12 @@ export function useDocumentLibrary({ initialDocumentName, api = defaultApi }: Us
   const openSavedDocument = useCallback(
     async (documentId: string): Promise<OpenedDocument> => {
       const selectionEpoch = ++selectionEpochRef.current;
-      const buffer = await api.readDocumentContent(documentId, { markOpened: true });
-      const documents =
+      const [buffer, documents] = await Promise.all([
+        api.readDocumentContent(documentId, { markOpened: true }),
         savedDocuments.find((document) => document.id === documentId) === undefined
-          ? await refreshDocuments()
-          : savedDocuments;
+          ? refreshDocuments()
+          : savedDocuments,
+      ]);
       const matchingDocument = documents.find((document) => document.id === documentId) ?? null;
 
       if (selectionEpoch !== selectionEpochRef.current) {
