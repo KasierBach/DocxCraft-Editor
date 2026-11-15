@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { PrismaPg } from '@prisma/adapter-pg';
 import type { FastifyInstance } from 'fastify';
+import JSZip from 'jszip';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AccountService } from '../accountService.ts';
@@ -37,6 +38,14 @@ const provider: OAuthProvider = {
 function readCookie(value: string | string[] | undefined) {
   const first = Array.isArray(value) ? value[0] : value;
   return first?.split(';')[0];
+}
+
+/** A minimal valid DOCX archive; document-route admission validates uploaded bytes. */
+async function makeDocx(text: string): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', '<Types/>');
+  zip.file('word/document.xml', `<w:p><w:t>${text}</w:t></w:p>`);
+  return zip.generateAsync({ type: 'nodebuffer' });
 }
 
 describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
@@ -82,6 +91,19 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
       cookie: readCookie(response.headers['set-cookie'])!,
       userId: (response.json() as { user: { id: string } }).user.id,
     };
+  }
+
+  /** Whole-store row counts used to prove denials leave no state behind. */
+  async function counts() {
+    const [documents, documentShares, documentComments, notifications, apiTokens, auditEvents] = await Promise.all([
+      prisma.document.count(),
+      prisma.documentShare.count(),
+      prisma.documentComment.count(),
+      prisma.notification.count(),
+      prisma.apiToken.count(),
+      prisma.auditEvent.count(),
+    ]);
+    return { documents, documentShares, documentComments, notifications, apiTokens, auditEvents };
   }
 
   it('covers workspace CRUD, public token access, notifications, and streaming chat', async () => {
@@ -180,5 +202,213 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('denies stranger workspace attempts on a foreign document and leaves share, comment, notification and audit state untouched', async () => {
+    const owner = await session();
+    const stranger = await session();
+    const now = new Date();
+    const documentId = randomUUID();
+    await prisma.document.create({
+      data: { id: documentId, ownerId: owner.userId, name: 'Owner.docx', folder: 'Private', sizeInBytes: 1, versionCount: 1, revision: 1, createdAt: now, updatedAt: now },
+    });
+    const share = await app.inject({ method: 'POST', url: `/api/workspace/documents/${documentId}/shares`, headers: { cookie: owner.cookie }, payload: { email: 'reviewer@example.com', role: 'viewer' } });
+    expect(share.statusCode).toBe(200);
+    const shareId = (share.json() as { id: string }).id;
+    const comment = await app.inject({ method: 'POST', url: `/api/workspace/documents/${documentId}/comments`, headers: { cookie: owner.cookie }, payload: { body: 'Owner note', paraId: 'p1' } });
+    expect(comment.statusCode).toBe(201);
+    const commentId = (comment.json() as { id: string }).id;
+    const guessedCommentId = randomUUID();
+
+    const strangerOwnDocumentId = randomUUID();
+    await prisma.document.create({
+      data: { id: strangerOwnDocumentId, ownerId: stranger.userId, name: 'Stranger.docx', sizeInBytes: 1, versionCount: 1, revision: 1, createdAt: now, updatedAt: now },
+    });
+
+    const before = await counts();
+    const strangerAuditBefore = await prisma.auditEvent.findMany({ where: { actorUserId: stranger.userId } });
+
+    const metadataPatch = await app.inject({ method: 'PATCH', url: `/api/workspace/documents/${documentId}`, headers: { cookie: stranger.cookie }, payload: { folder: 'Stolen' } });
+    expect(metadataPatch.statusCode).toBe(404);
+    const sharePost = await app.inject({ method: 'POST', url: `/api/workspace/documents/${documentId}/shares`, headers: { cookie: stranger.cookie }, payload: { email: 'attacker@example.com', role: 'editor' } });
+    expect(sharePost.statusCode).toBe(404);
+    const sharesGet = await app.inject({ method: 'GET', url: `/api/workspace/documents/${documentId}/shares`, headers: { cookie: stranger.cookie } });
+    expect(sharesGet.statusCode).toBe(404);
+    // The denial must not leak the owner's share list in the error body.
+    expect(sharesGet.body).not.toContain('reviewer@example.com');
+    const commentPost = await app.inject({ method: 'POST', url: `/api/workspace/documents/${documentId}/comments`, headers: { cookie: stranger.cookie }, payload: { body: 'Stranger note' } });
+    expect(commentPost.statusCode).toBe(404);
+    // A guessed (nonexistent) comment id 404s from the lookup before access checks.
+    const resolveGuessed = await app.inject({ method: 'PATCH', url: `/api/workspace/comments/${guessedCommentId}`, headers: { cookie: stranger.cookie }, payload: { resolved: true } });
+    expect(resolveGuessed.statusCode).toBe(404);
+    // Even with the real comment id, a guest stranger cannot resolve: no email, no share match.
+    const resolveKnown = await app.inject({ method: 'PATCH', url: `/api/workspace/comments/${commentId}`, headers: { cookie: stranger.cookie }, payload: { resolved: true } });
+    expect(resolveKnown.statusCode).toBe(404);
+    // Non-owner share deletion on a foreign document is a plain 404.
+    const foreignShareDelete = await app.inject({ method: 'DELETE', url: `/api/workspace/documents/${documentId}/shares/${shareId}`, headers: { cookie: stranger.cookie } });
+    expect(foreignShareDelete.statusCode).toBe(404);
+
+    // Deletion is scoped by (shareId, documentId): a foreign but correctly
+    // shaped share id pasted into the stranger's own document is a silent
+    // no-op, and so is a plain wrong id on their own document.
+    const ownDocumentForeignShareDelete = await app.inject({ method: 'DELETE', url: `/api/workspace/documents/${strangerOwnDocumentId}/shares/${shareId}`, headers: { cookie: stranger.cookie } });
+    expect(ownDocumentForeignShareDelete.statusCode).toBe(204);
+    const ownDocumentWrongShareDelete = await app.inject({ method: 'DELETE', url: `/api/workspace/documents/${strangerOwnDocumentId}/shares/${randomUUID()}`, headers: { cookie: stranger.cookie } });
+    expect(ownDocumentWrongShareDelete.statusCode).toBe(204);
+
+    expect(await counts()).toEqual(before);
+    expect(await prisma.auditEvent.findMany({ where: { actorUserId: stranger.userId } })).toEqual(strangerAuditBefore);
+    expect(await prisma.document.findUniqueOrThrow({ where: { id: documentId } })).toMatchObject({ folder: 'Private', isStarred: false });
+    expect(await prisma.documentShare.count()).toBe(1);
+    expect(await prisma.documentShare.findUniqueOrThrow({ where: { id: shareId } })).toMatchObject({ documentId, email: 'reviewer@example.com', role: 'viewer' });
+    expect(await prisma.documentComment.count()).toBe(1);
+    expect(await prisma.documentComment.findUniqueOrThrow({ where: { id: commentId } })).toMatchObject({ body: 'Owner note', resolvedAt: null });
+    expect(await prisma.notification.count()).toBe(0);
+  });
+
+  it('denied stranger requests leave document, share, comment, notification and audit counts unchanged while a successful owner action still audits', async () => {
+    const owner = await session();
+    const stranger = await session();
+    const now = new Date();
+    const documentId = randomUUID();
+    await prisma.document.create({
+      data: { id: documentId, ownerId: owner.userId, name: 'Untouched.docx', sizeInBytes: 1, versionCount: 1, revision: 1, createdAt: now, updatedAt: now },
+    });
+
+    const before = await counts();
+    const strangerAuditBefore = await prisma.auditEvent.findMany({ where: { actorUserId: stranger.userId } });
+    expect(strangerAuditBefore).toEqual([]);
+
+    const denials = await Promise.all([
+      app.inject({ method: 'PATCH', url: `/api/workspace/documents/${documentId}`, headers: { cookie: stranger.cookie }, payload: { isStarred: true } }),
+      app.inject({ method: 'POST', url: `/api/workspace/documents/${documentId}/shares`, headers: { cookie: stranger.cookie }, payload: { email: 'attacker@example.com', role: 'editor' } }),
+      app.inject({ method: 'POST', url: `/api/workspace/documents/${documentId}/comments`, headers: { cookie: stranger.cookie }, payload: { body: 'Injected' } }),
+      app.inject({ method: 'DELETE', url: `/api/workspace/documents/${documentId}/shares/${randomUUID()}`, headers: { cookie: stranger.cookie } }),
+    ]);
+    for (const denial of denials) {
+      expect(denial.statusCode).toBe(404);
+    }
+
+    expect(await counts()).toEqual(before);
+    expect(await prisma.auditEvent.findMany({ where: { actorUserId: stranger.userId } })).toEqual(strangerAuditBefore);
+
+    // Positive control: the audit service is wired, so a successful owner write
+    // does produce an audit row. Workspace mutations are not audited; the
+    // document route is the audited owner action on this app.
+    const created = await app.inject({ method: 'POST', url: '/api/documents', headers: { cookie: owner.cookie, origin: BASE_URL, 'content-type': 'application/octet-stream', 'x-document-name': 'Audited.docx' }, payload: await makeDocx('Audit control') });
+    expect(created.statusCode).toBe(201);
+    const ownerEvents = await prisma.auditEvent.findMany({ where: { actorUserId: owner.userId } });
+    expect(ownerEvents.map((event) => event.action)).toEqual(['document.create']);
+    expect(ownerEvents[0]?.documentId).toBe((created.json() as { id: string }).id);
+    const after = await counts();
+    expect(after).toEqual({ ...before, auditEvents: before.auditEvents + 1 });
+  });
+
+  it('requires editor access to resolve a comment: guest stranger denied, owner resolves and persists resolvedAt', async () => {
+    const owner = await session();
+    const created = await app.inject({ method: 'POST', url: '/api/documents', headers: { cookie: owner.cookie, origin: BASE_URL, 'content-type': 'application/octet-stream', 'x-document-name': 'Resolve.docx' }, payload: await makeDocx('Resolve me') });
+    expect(created.statusCode).toBe(201);
+    const createdBody = created.json() as { id: string; name: string; sizeInBytes: number };
+    // FileDocumentStore keeps bytes on disk only; workspace access checks read
+    // the database, so mirror the route-created document the way the hosted
+    // PostgresDocumentStore does in production.
+    const now = new Date();
+    await prisma.document.create({
+      data: { id: createdBody.id, ownerId: owner.userId, name: createdBody.name, sizeInBytes: createdBody.sizeInBytes, versionCount: 1, revision: 1, createdAt: now, updatedAt: now },
+    });
+
+    const comment = await app.inject({ method: 'POST', url: `/api/workspace/documents/${createdBody.id}/comments`, headers: { cookie: owner.cookie }, payload: { body: 'Needs work' } });
+    expect(comment.statusCode).toBe(201);
+    const commentId = (comment.json() as { id: string }).id;
+
+    const stranger = await session();
+    const strangerResolve = await app.inject({ method: 'PATCH', url: `/api/workspace/comments/${commentId}`, headers: { cookie: stranger.cookie }, payload: { resolved: true } });
+    expect(strangerResolve.statusCode).toBe(404);
+    expect((await prisma.documentComment.findUniqueOrThrow({ where: { id: commentId } })).resolvedAt).toBeNull();
+
+    const ownerResolve = await app.inject({ method: 'PATCH', url: `/api/workspace/comments/${commentId}`, headers: { cookie: owner.cookie }, payload: { resolved: true } });
+    expect(ownerResolve.statusCode).toBe(200);
+    expect((ownerResolve.json() as { resolvedAt: string | null }).resolvedAt).not.toBeNull();
+    expect((await prisma.documentComment.findUniqueOrThrow({ where: { id: commentId } })).resolvedAt).not.toBeNull();
+  });
+
+  it('rejects foreign origin and referer on state-changing workspace routes and lets a matching referer through', async () => {
+    const owner = await session();
+    const now = new Date();
+    const documentId = randomUUID();
+    await prisma.document.create({
+      data: { id: documentId, ownerId: owner.userId, name: 'Guarded.docx', folder: 'Keep', sizeInBytes: 1, versionCount: 1, revision: 1, createdAt: now, updatedAt: now },
+    });
+    const before = await counts();
+
+    // Even the document's own owner is rejected with a foreign Origin.
+    const evilOriginPatch = await app.inject({ method: 'PATCH', url: `/api/workspace/documents/${documentId}`, headers: { cookie: owner.cookie, origin: 'https://evil.example' }, payload: { folder: 'Hijacked' } });
+    expect(evilOriginPatch.statusCode).toBe(403);
+    expect((evilOriginPatch.json() as { message: string }).message).toBe('Request origin is not allowed.');
+
+    const attempts: Array<{ method: 'PATCH' | 'POST' | 'DELETE'; url: string; payload?: Record<string, unknown> }> = [
+      { method: 'PATCH', url: `/api/workspace/documents/${documentId}`, payload: { folder: 'Hijacked' } },
+      { method: 'POST', url: `/api/workspace/documents/${documentId}/shares`, payload: { email: 'attacker@example.com', role: 'editor' } },
+      { method: 'POST', url: `/api/workspace/documents/${documentId}/comments`, payload: { body: 'Injected' } },
+      { method: 'POST', url: '/api/account/tokens', payload: { name: 'Stolen token' } },
+      { method: 'DELETE', url: `/api/account/tokens/${randomUUID()}` },
+    ];
+    const foreignHeaders: Array<{ origin?: string; referer?: string }> = [
+      { origin: 'https://evil.example' },
+      { referer: 'https://evil.example/documents' },
+    ];
+    for (const foreign of foreignHeaders) {
+      for (const attempt of attempts) {
+        const response = await app.inject({ method: attempt.method, url: attempt.url, headers: { cookie: owner.cookie, ...foreign }, payload: attempt.payload });
+        expect(response.statusCode, `${attempt.method} ${attempt.url} with ${foreign.origin ?? foreign.referer}`).toBe(403);
+        expect(await counts()).toEqual(before);
+      }
+    }
+
+    // A matching Origin passes the gate and the mutation really runs.
+    const matchingOrigin = await app.inject({ method: 'PATCH', url: `/api/workspace/documents/${documentId}`, headers: { cookie: owner.cookie, origin: BASE_URL }, payload: { folder: 'Moved' } });
+    expect(matchingOrigin.statusCode).toBe(200);
+    expect((matchingOrigin.json() as { folder: string | null }).folder).toBe('Moved');
+    // A matching Referer passes too — the branch the denials above never reach.
+    const matchingReferer = await app.inject({ method: 'PATCH', url: `/api/workspace/documents/${documentId}`, headers: { cookie: owner.cookie, referer: `${BASE_URL}/documents` }, payload: { folder: 'Moved again' } });
+    expect(matchingReferer.statusCode).toBe(200);
+    expect((matchingReferer.json() as { folder: string | null }).folder).toBe('Moved again');
+  });
+
+  it('returns API tokens once, keeps them out of listings, and makes foreign revocation a silent no-op', async () => {
+    const userA = await session();
+    const userB = await session();
+    const createdA = await app.inject({ method: 'POST', url: '/api/account/tokens', headers: { cookie: userA.cookie }, payload: { name: 'show once' } });
+    expect(createdA.statusCode).toBe(201);
+    const tokenA = createdA.json() as { id: string; token: string };
+    expect(tokenA.token).toMatch(/^dxc_/);
+    const createdB = await app.inject({ method: 'POST', url: '/api/account/tokens', headers: { cookie: userB.cookie }, payload: { name: 'foreign token' } });
+    expect(createdB.statusCode).toBe(201);
+    const tokenB = createdB.json() as { id: string; token: string };
+
+    const listA = await app.inject({ method: 'GET', url: '/api/account/tokens', headers: { cookie: userA.cookie } });
+    expect(listA.statusCode).toBe(200);
+    const listAIds = (listA.json() as Array<{ id: string }>).map((row) => row.id);
+    expect(listAIds).toContain(tokenA.id);
+    expect(listAIds).not.toContain(tokenB.id);
+    expect(JSON.stringify(listA.json())).not.toContain(tokenA.token);
+    expect(JSON.stringify(listA.json())).not.toContain(tokenB.token);
+
+    const listB = await app.inject({ method: 'GET', url: '/api/account/tokens', headers: { cookie: userB.cookie } });
+    expect(listB.statusCode).toBe(200);
+    expect((listB.json() as Array<{ id: string }>).map((row) => row.id)).toEqual([tokenB.id]);
+    expect(JSON.stringify(listB.json())).not.toContain(tokenA.token);
+
+    // Revoking another user's token is a silent no-op: 204, row intact, token live.
+    const foreignRevoke = await app.inject({ method: 'DELETE', url: `/api/account/tokens/${tokenB.id}`, headers: { cookie: userA.cookie } });
+    expect(foreignRevoke.statusCode).toBe(204);
+    expect((await prisma.apiToken.findUniqueOrThrow({ where: { id: tokenB.id } })).revokedAt).toBeNull();
+    expect((await app.inject({ method: 'GET', url: '/api/public/documents', headers: { authorization: `Bearer ${tokenB.token}` } })).statusCode).toBe(200);
+
+    // Revoking your own token takes effect immediately.
+    const ownRevoke = await app.inject({ method: 'DELETE', url: `/api/account/tokens/${tokenA.id}`, headers: { cookie: userA.cookie } });
+    expect(ownRevoke.statusCode).toBe(204);
+    expect((await prisma.apiToken.findUniqueOrThrow({ where: { id: tokenA.id } })).revokedAt).not.toBeNull();
+    expect((await app.inject({ method: 'GET', url: '/api/public/documents', headers: { authorization: `Bearer ${tokenA.token}` } })).statusCode).toBe(401);
   });
 });
