@@ -408,6 +408,16 @@ export function buildDocumentApiApp({
   /** Per-owner limits; only enforced when accounts are enabled. */
   quotas?: { maxDocuments: number; maxStorageBytes: number };
 }): FastifyInstance {
+  // Hosted multi-user isolation is enforced inside the store via forAccess/
+  // forEditor share scoping. A store without those views would fall back to
+  // forOwner and serve every user's documents to every session, so refuse the
+  // combination instead of booting a leaky app.
+  if (accounts && typeof store.forAccess !== 'function') {
+    throw new Error(
+      'Hosted accounts require a share-scoped document store (forAccess/forEditor). Configure DOCUMENT_STORE=postgres.',
+    );
+  }
+
   const app = Fastify({
     bodyLimit: MAX_DOCUMENT_BYTES,
     logger,

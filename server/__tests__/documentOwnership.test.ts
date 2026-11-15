@@ -13,6 +13,7 @@ import { buildDocumentApiApp } from '../app.ts';
 import { AuditService } from '../audit.ts';
 import type { OAuthProvider } from '../auth/providers.ts';
 import { DiskBlobStorage } from '../blobStorage.ts';
+import { createDocumentStore } from '../documentStore.ts';
 import { PrismaClient } from '../generated/prisma/client.ts';
 import { PostgresDocumentStore } from '../postgresDocumentStore.ts';
 import { SessionService, SESSION_COOKIE_NAME } from '../session.ts';
@@ -560,5 +561,24 @@ describe.skipIf(!hasDatabase)('document ownership', () => {
     expect(await prisma.document.findUniqueOrThrow({ where: { id: document.id } })).toMatchObject({
       revision: 1,
     });
+  });
+
+  it('refuses to serve hosted accounts through a store without share scoping', async () => {
+    // The file store cannot scope reads by share role: with hosted accounts it
+    // would fall back to forOwner and serve every user's documents to every
+    // session. The app must refuse to boot on that combination instead.
+    const fileStoreRoot = await mkdtemp(join(tmpdir(), 'docx-hosted-file-'));
+    expect(() =>
+      buildDocumentApiApp({
+        store: createDocumentStore({ rootDirectory: fileStoreRoot }),
+        staticDir: '',
+        accounts: {
+          accounts,
+          sessions,
+          providers: [unusedProvider],
+          baseUrl: BASE_URL,
+        },
+      }),
+    ).toThrow(/share-scoped document store/);
   });
 });

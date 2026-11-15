@@ -13,8 +13,9 @@ import { AccountService } from '../accountService.ts';
 import { buildDocumentApiApp } from '../app.ts';
 import type { OAuthProvider } from '../auth/providers.ts';
 import { AuditService } from '../audit.ts';
-import { createDocumentStore } from '../documentStore.ts';
+import { DiskBlobStorage } from '../blobStorage.ts';
 import { PrismaClient } from '../generated/prisma/client.ts';
+import { PostgresDocumentStore } from '../postgresDocumentStore.ts';
 import { SessionService } from '../session.ts';
 import { WorkspaceService } from '../workspace.ts';
 import { acquireDatabaseLock } from './support/databaseLock.ts';
@@ -59,7 +60,12 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
     const accounts = new AccountService({ prisma });
     app = buildDocumentApiApp({
-      store: createDocumentStore({ rootDirectory: await mkdtemp(join(tmpdir(), 'docx-workspace-routes-')) }),
+      // Hosted accounts require a share-scoped store (the app refuses to boot
+      // otherwise), so route-created documents land in prisma like production.
+      store: new PostgresDocumentStore({
+        prisma,
+        blobs: new DiskBlobStorage({ rootDir: await mkdtemp(join(tmpdir(), 'docx-workspace-routes-')) }),
+      }),
       staticDir: '',
       accounts: {
         accounts,
@@ -301,7 +307,9 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     expect(ownerEvents.map((event) => event.action)).toEqual(['document.create']);
     expect(ownerEvents[0]?.documentId).toBe((created.json() as { id: string }).id);
     const after = await counts();
-    expect(after).toEqual({ ...before, auditEvents: before.auditEvents + 1 });
+    // The PostgresDocumentStore persists the route-created document row, so
+    // the successful control adds one document alongside its audit event.
+    expect(after).toEqual({ ...before, documents: before.documents + 1, auditEvents: before.auditEvents + 1 });
   });
 
   it('requires editor access to resolve a comment: guest stranger denied, owner resolves and persists resolvedAt', async () => {
@@ -309,13 +317,8 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     const created = await app.inject({ method: 'POST', url: '/api/documents', headers: { cookie: owner.cookie, origin: BASE_URL, 'content-type': 'application/octet-stream', 'x-document-name': 'Resolve.docx' }, payload: await makeDocx('Resolve me') });
     expect(created.statusCode).toBe(201);
     const createdBody = created.json() as { id: string; name: string; sizeInBytes: number };
-    // FileDocumentStore keeps bytes on disk only; workspace access checks read
-    // the database, so mirror the route-created document the way the hosted
-    // PostgresDocumentStore does in production.
-    const now = new Date();
-    await prisma.document.create({
-      data: { id: createdBody.id, ownerId: owner.userId, name: createdBody.name, sizeInBytes: createdBody.sizeInBytes, versionCount: 1, revision: 1, createdAt: now, updatedAt: now },
-    });
+    // The PostgresDocumentStore writes prisma.document rows for route-created
+    // documents, so workspace access checks see this document directly.
 
     const comment = await app.inject({ method: 'POST', url: `/api/workspace/documents/${createdBody.id}/comments`, headers: { cookie: owner.cookie }, payload: { body: 'Needs work' } });
     expect(comment.statusCode).toBe(201);

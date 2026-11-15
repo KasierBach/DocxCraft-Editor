@@ -12,7 +12,7 @@ import { AccountService } from '../accountService.ts';
 import { buildDocumentApiApp } from '../app.ts';
 import type { OAuthProvider } from '../auth/providers.ts';
 import { DiskBlobStorage } from '../blobStorage.ts';
-import { createDocumentStore } from '../documentStore.ts';
+
 import { PrismaClient } from '../generated/prisma/client.ts';
 import { PostgresDocumentStore } from '../postgresDocumentStore.ts';
 import { SessionService, SESSION_COOKIE_NAME } from '../session.ts';
@@ -74,7 +74,12 @@ describe.skipIf(!hasDatabase)('auth routes (guest → sign-in)', () => {
     sessions = new SessionService({ prisma, ttlMs: 60_000 });
 
     app = buildDocumentApiApp({
-      store: createDocumentStore({ rootDirectory: await mkdtemp(join(tmpdir(), 'docx-auth-')) }),
+      // Hosted accounts require a share-scoped store; the OAuth/session flows
+      // here do not depend on document bytes, but the guard demands one.
+      store: new PostgresDocumentStore({
+        prisma,
+        blobs: new DiskBlobStorage({ rootDir: await mkdtemp(join(tmpdir(), 'docx-auth-')) }),
+      }),
       staticDir: '',
       accounts: {
         accounts,
