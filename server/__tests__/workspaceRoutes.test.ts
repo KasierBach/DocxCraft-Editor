@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 
 import { PrismaPg } from '@prisma/adapter-pg';
@@ -777,6 +778,93 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it('releases the upstream provider when the client disconnects mid-stream', async () => {
+    // A dedicated listening app: app.inject cannot simulate a client socket
+    // closing mid-stream, so this witness needs a real loopback connection.
+    const disconnectStore = new PostgresDocumentStore({
+      prisma,
+      blobs: new DiskBlobStorage({ rootDir: await mkdtemp(join(tmpdir(), 'docx-ai-disconnect-')) }),
+    });
+    const disconnectApp = buildDocumentApiApp({
+      store: disconnectStore,
+      staticDir: '',
+      accounts: {
+        accounts: new AccountService({ prisma }),
+        sessions: new SessionService({ prisma, ttlMs: 60_000 }),
+        providers: [provider],
+        baseUrl: BASE_URL,
+      },
+      workspace: new WorkspaceService({ prisma }),
+      ai: { enabled: true, apiKey: 'test-key', provider: 'test', baseUrl: 'https://ai.example/v1', model: 'test-model', maxRequestsPerHour: 10 },
+    });
+    await disconnectApp.ready();
+
+    const encoder = new TextEncoder();
+    let upstreamSignal: AbortSignal | undefined;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      ((_url: string | URL | Request, init?: RequestInit) => {
+        upstreamSignal = init?.signal ?? undefined;
+        return Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                // One delivered event, then the upstream stays open forever.
+                controller.enqueue(
+                  encoder.encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'),
+                );
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          ),
+        );
+      }) as unknown as typeof fetch,
+    );
+
+    // The client uses undici's own fetch so the spy only intercepts the
+    // server-side upstream call.
+    const { fetch: undiciFetch } = await import('undici');
+
+    try {
+      console.error('DBG: listening');
+      await disconnectApp.listen({ port: 0, host: '127.0.0.1' });
+      console.error('DBG: listening done', (disconnectApp.server.address() as AddressInfo).port);
+      const address = disconnectApp.server.address() as AddressInfo;
+      const { cookie } = await session();
+
+      const controller = new AbortController();
+      const clientResponse = await undiciFetch(
+        `http://127.0.0.1:${address.port}/api/ai/chat`,
+        {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/json' },
+          body: JSON.stringify({ messages: [{ role: 'user', content: 'hello' }] }),
+          signal: controller.signal,
+        },
+      );
+      console.error('DBG: client response', clientResponse.status);
+      expect(clientResponse.status).toBe(200);
+
+      const reader = clientResponse.body!.getReader();
+      console.error('DBG: reading first chunk');
+      const first = await reader.read();
+      console.error('DBG: first chunk done=', first.done);
+      expect(first.done).toBe(false);
+
+      // The browser disconnects mid-stream.
+      console.error('DBG: aborting client');
+      controller.abort();
+
+      // The upstream fetch must be released shortly after the client socket
+      // closes instead of running until the provider timeout.
+      console.error('DBG: polling upstream signal');
+      await expect.poll(() => upstreamSignal?.aborted ?? false, { timeout: 5_000 }).toBe(true);
+      console.error('DBG: poll passed');
+    } finally {
+      fetchSpy.mockRestore();
+      await disconnectApp.close();
     }
   });
 });

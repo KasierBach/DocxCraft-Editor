@@ -205,13 +205,14 @@ async function streamOpenAiCompatible(
   config: AiGatewayConfig,
   model: string,
   messages: Array<{ role: string; content: string }>,
+  signal: AbortSignal,
 ) {
   const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: { authorization: `Bearer ${config.apiKey}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model, messages, stream: true }),
-    signal: AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS),
+    signal,
   });
   if (!response.ok) {
     throw new WorkspaceError(`AI provider returned ${response.status}.`, 502);
@@ -227,6 +228,7 @@ async function streamAnthropic(
   config: AiGatewayConfig,
   model: string,
   messages: Array<{ role: string; content: string }>,
+  signal: AbortSignal,
 ) {
   const system = messages.find((message) => message.role === 'system')?.content;
   const response = await fetch(`${config.baseUrl.replace(/\/$/, '')}/messages`, {
@@ -245,7 +247,7 @@ async function streamAnthropic(
         .filter((message) => message.role !== 'system')
         .map((message) => ({ role: message.role === 'assistant' ? 'assistant' : 'user', content: message.content })),
     }),
-    signal: AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS),
+    signal,
   });
   if (!response.ok) throw new WorkspaceError(`AI provider returned ${response.status}.`, 502);
   await pipeEventStream(reply, response, (data) => {
@@ -259,6 +261,7 @@ async function streamGemini(
   config: AiGatewayConfig,
   model: string,
   messages: Array<{ role: string; content: string }>,
+  signal: AbortSignal,
 ) {
   const baseUrl = config.baseUrl.replace(/\/$/, '');
   const versionedBaseUrl = baseUrl.endsWith('/v1beta') ? baseUrl : `${baseUrl}/v1beta`;
@@ -272,7 +275,7 @@ async function streamGemini(
         parts: [{ text: message.content }],
       })),
     }),
-    signal: AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS),
+    signal,
   });
   if (!response.ok) throw new WorkspaceError(`AI provider returned ${response.status}.`, 502);
   await pipeEventStream(reply, response, (data) => {
@@ -287,16 +290,22 @@ async function streamAiProvider(
   provider: string,
   model: string,
   messages: Array<{ role: string; content: string }>,
+  disconnectSignal?: AbortSignal,
 ) {
+  // The upstream must be released when the client goes away, not only at the
+  // provider timeout: compose the per-request disconnect signal with the cap.
+  const signal = disconnectSignal
+    ? AbortSignal.any([AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS), disconnectSignal])
+    : AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS);
   switch (providerOption(provider).protocol) {
     case 'anthropic':
-      await streamAnthropic(reply, config, model, messages);
+      await streamAnthropic(reply, config, model, messages, signal);
       return;
     case 'gemini':
-      await streamGemini(reply, config, model, messages);
+      await streamGemini(reply, config, model, messages, signal);
       return;
     default:
-      await streamOpenAiCompatible(reply, config, model, messages);
+      await streamOpenAiCompatible(reply, config, model, messages, signal);
   }
 }
 
@@ -477,10 +486,17 @@ export function registerWorkspaceRoutes(
       ...body.messages,
     ];
     await options.audit?.record({ action: 'ai.chat', actorUserId: session.user.id, ip: request.ip });
+    // Release the upstream when the client goes away mid-stream. The response
+    // stream's close event fires when the underlying socket dies (and after a
+    // natural completion, where aborting is a harmless no-op); the request
+    // stream's own close fires as soon as the body is consumed, which is too
+    // early to distinguish a disconnect.
+    const disconnect = new AbortController();
+    reply.raw.on('close', () => disconnect.abort());
     try {
       const provider = preference.provider || ai.provider;
       const config = { ...ai, baseUrl: resolveAiBaseUrl(provider, ai, preference.baseUrl) };
-      await streamAiProvider(reply, config, provider, preference.model || ai.model, messages);
+      await streamAiProvider(reply, config, provider, preference.model || ai.model, messages, disconnect.signal);
     } catch (error) {
       if (error instanceof WorkspaceError) throw error;
       throw new WorkspaceError('The AI provider could not be reached.', 502);
