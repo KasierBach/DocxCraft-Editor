@@ -10,7 +10,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { AccountService } from '../accountService.ts';
 import { buildDocumentApiApp } from '../app.ts';
 import { AuditService } from '../audit.ts';
-import { createDocumentStore } from '../documentStore.ts';
+import { DiskBlobStorage } from '../blobStorage.ts';
+import { PostgresDocumentStore } from '../postgresDocumentStore.ts';
 import { PrismaClient } from '../generated/prisma/client.ts';
 import { SessionService, SESSION_COOKIE_NAME } from '../session.ts';
 import { acquireDatabaseLock } from './support/databaseLock.ts';
@@ -41,8 +42,11 @@ describe.skipIf(!hasDatabase)('account avatar', () => {
     prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
 
     app = buildDocumentApiApp({
-      store: createDocumentStore({
-        rootDirectory: await mkdtemp(join(tmpdir(), 'docx-avatar-')),
+      // Hosted accounts require a share-scoped store (the app refuses to boot
+      // otherwise); these account routes do not depend on document bytes.
+      store: new PostgresDocumentStore({
+        prisma,
+        blobs: new DiskBlobStorage({ rootDir: await mkdtemp(join(tmpdir(), 'docx-avatar-')) }),
       }),
       staticDir: '',
       accounts: {

@@ -14,7 +14,8 @@ import { buildDocumentApiApp } from '../app.ts';
 import type { OAuthProvider } from '../auth/providers.ts';
 import { ACTIVITY_DEFAULT_LIMIT, AuditService } from '../audit.ts';
 import { readCookies } from '../cookies.ts';
-import { createDocumentStore } from '../documentStore.ts';
+import { DiskBlobStorage } from '../blobStorage.ts';
+import { PostgresDocumentStore } from '../postgresDocumentStore.ts';
 import { PrismaClient } from '../generated/prisma/client.ts';
 import { SessionService, SESSION_COOKIE_NAME, hashSessionToken } from '../session.ts';
 import { acquireDatabaseLock } from './support/databaseLock.ts';
@@ -73,8 +74,11 @@ describe.skipIf(!hasDatabase)('account profile routes', () => {
     sessionService = new SessionService({ prisma, ttlMs: 60_000 });
 
     app = buildDocumentApiApp({
-      store: createDocumentStore({
-        rootDirectory: await mkdtemp(join(tmpdir(), 'docx-account-profile-')),
+      // Hosted accounts require a share-scoped store (the app refuses to boot
+      // otherwise); these account routes do not depend on document bytes.
+      store: new PostgresDocumentStore({
+        prisma,
+        blobs: new DiskBlobStorage({ rootDir: await mkdtemp(join(tmpdir(), 'docx-account-profile-')) }),
       }),
       staticDir: '',
       accounts: {
