@@ -743,8 +743,19 @@ export default function App() {
     [currentDocumentId, discardRecovery, documentName, rememberSavedSource, source.kind],
   );
 
+  // A save request that arrives while another save is in flight must not be
+  // dropped: once the flight settles, the newest edits still need their own
+  // save. One queued request is honoured after the settle; 'manual' keeps the
+  // user's Save feedback and 'autosave' stays quiet.
+  const saveTrailingRequestRef = useRef<'manual' | 'autosave' | null>(null);
+
   const handleSaveDocument = useCallback(async () => {
-    if (isSaving || savePendingRef.current) return;
+    if (isSaving || savePendingRef.current) {
+      if (saveTrailingRequestRef.current === null || saveTrailingRequestRef.current === 'autosave') {
+        saveTrailingRequestRef.current = 'manual';
+      }
+      return;
+    }
     savePendingRef.current = true;
     const sourceEpoch = sourceEpochRef.current;
     const editRevision = editRevisionRef.current;
@@ -785,7 +796,12 @@ export default function App() {
    * reported through the status bar and the library's error state.
    */
   const handleAutosave = useCallback(async () => {
-    if (isSaving || savePendingRef.current) return;
+    if (isSaving || savePendingRef.current) {
+      if (saveTrailingRequestRef.current === null) {
+        saveTrailingRequestRef.current = 'autosave';
+      }
+      return;
+    }
     savePendingRef.current = true;
     const sourceEpoch = sourceEpochRef.current;
     const editRevision = editRevisionRef.current;
@@ -814,6 +830,21 @@ export default function App() {
     isDirty,
     save: handleAutosave,
   });
+
+  // Consume one queued save request once the save flight has settled. A clean
+  // document means the settled save already persisted this buffer, so running
+  // the queued request would only duplicate those bytes. An autosave request
+  // belongs to the document that was open when it was queued, so it is dropped
+  // if that document is no longer the autosave-enabled saved document.
+  useEffect(() => {
+    const queuedKind = saveTrailingRequestRef.current;
+    if (isSaving || queuedKind === null) return;
+    saveTrailingRequestRef.current = null;
+    if (!isDirty) return;
+    if (queuedKind === 'autosave' && source.kind !== 'saved-document') return;
+    const queuedSave = queuedKind === 'autosave' ? handleAutosave : handleSaveDocument;
+    void queuedSave();
+  }, [handleAutosave, handleSaveDocument, isDirty, isSaving, source.kind]);
 
   const handleSaveAsDocument = useCallback(async () => {
     if (isSaving || savePendingRef.current) return;

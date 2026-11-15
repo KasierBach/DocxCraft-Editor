@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -133,6 +133,9 @@ vi.mock('../hooks/useDocumentLibrary', async () => {
     useDocumentLibrary: ({ initialDocumentName }: { initialDocumentName: string }) => {
       const [documentName, setDocumentName] = React.useState(initialDocumentName);
       const [currentDocumentId, setCurrentDocumentId] = React.useState<string | null>(null);
+      // Mirror the real hook: isSaving stays true for the whole saveCurrentDocument
+      // flight, so App-level save admission sees the same pending window.
+      const [isSaving, setIsSaving] = React.useState(false);
 
       return {
         currentDocumentId,
@@ -140,7 +143,7 @@ vi.mock('../hooks/useDocumentLibrary', async () => {
         documentName,
         isLoadingDocuments: false,
         isLoadingVersions: false,
-        isSaving: false,
+        isSaving,
         libraryError: null,
         versionError: null,
         savedDocuments: mockedSavedDocuments,
@@ -151,7 +154,14 @@ vi.mock('../hooks/useDocumentLibrary', async () => {
         setDocumentName,
         refreshDocuments,
         refreshVersions,
-        saveCurrentDocument,
+        saveCurrentDocument: async (...args: Parameters<typeof saveCurrentDocument>) => {
+          setIsSaving(true);
+          try {
+            return await saveCurrentDocument(...args);
+          } finally {
+            setIsSaving(false);
+          }
+        },
         openSavedDocument: async (documentId: string) => {
           const openedDocument = await openSavedDocument(documentId);
           setCurrentDocumentId(documentId);
@@ -535,6 +545,187 @@ describe('App handler and deep-link flows', () => {
       expect(screen.getByRole('dialog')).toBeInTheDocument();
     });
     expect(screen.queryByRole('option')).not.toBeInTheDocument();
+  });
+
+  it('runs a save issued while another save is pending once the pending save settles', async () => {
+    const user = userEvent.setup();
+    const bufferA = new Uint8Array([1]).buffer;
+    const bufferB = new Uint8Array([2]).buffer;
+    const savedA = makeSavedDocument('doc-1', 'Sample.docx');
+    const savedB = makeSavedDocument('doc-1', 'Sample.docx');
+    let releasePendingSave!: () => void;
+    editorSave
+      .mockResolvedValueOnce(bufferA)
+      .mockResolvedValue(bufferB);
+    saveCurrentDocument
+      .mockImplementationOnce(
+        () =>
+          new Promise<typeof savedA>((resolve) => {
+            releasePendingSave = () => resolve(savedA);
+          }),
+      )
+      .mockResolvedValue(savedB);
+
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /simulate content change/i }));
+    await user.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => {
+      expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+    });
+
+    // Edits made while the first save is still in flight leave the document
+    // dirty without a new isDirty transition, so a second explicit save is the
+    // only path that can persist the newer buffer. The Save button reads
+    // "Saving…" while pending, so the request arrives through Ctrl+S, matching
+    // the browser witness for this defect.
+    await user.click(screen.getByRole('button', { name: /simulate content change/i }));
+    await user.keyboard('{Control>}s{/Control}');
+    expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+
+    releasePendingSave();
+
+    await waitFor(() => {
+      expect(saveCurrentDocument).toHaveBeenCalledTimes(2);
+    });
+    expect(saveCurrentDocument.mock.calls[1]?.[0]).toBe(bufferB);
+    await waitFor(() => {
+      expect(screen.queryByText(/^unsaved changes$/i)).not.toBeInTheDocument();
+    });
+    // Exactly one trailing save: the queued request is consumed once.
+    await act(async () => {});
+    expect(saveCurrentDocument).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops a save issued while pending when the settled save already persisted that buffer', async () => {
+    const user = userEvent.setup();
+    const bufferA = new Uint8Array([1]).buffer;
+    const savedA = makeSavedDocument('doc-1', 'Sample.docx');
+    let releasePendingSave!: () => void;
+    editorSave.mockResolvedValue(bufferA);
+    saveCurrentDocument.mockImplementationOnce(
+      () =>
+        new Promise<typeof savedA>((resolve) => {
+          releasePendingSave = () => resolve(savedA);
+        }),
+    );
+
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /simulate content change/i }));
+    await user.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => {
+      expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+    });
+
+    // No edits between the two requests: a queued save would only duplicate
+    // the bytes the pending save is already writing.
+    await user.keyboard('{Control>}s{/Control}');
+
+    releasePendingSave();
+
+    await waitFor(() => {
+      expect(screen.queryByText(/^unsaved changes$/i)).not.toBeInTheDocument();
+    });
+    expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+    await act(async () => {});
+    expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists edits queued behind a pending save through a quiet autosave retry', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const bufferA = new Uint8Array([1]).buffer;
+      const bufferB = new Uint8Array([2]).buffer;
+      openSavedDocument.mockResolvedValue({
+        id: 'doc-42',
+        name: 'Deep Linked.docx',
+        buffer: new ArrayBuffer(8),
+      });
+      const savedA = makeSavedDocument('doc-42', 'Deep Linked.docx');
+      let releasePendingSave!: () => void;
+      editorSave
+        .mockResolvedValueOnce(bufferA)
+        .mockResolvedValue(bufferB);
+      saveCurrentDocument
+        .mockImplementationOnce(
+          () =>
+            new Promise<typeof savedA>((resolve) => {
+              releasePendingSave = () => resolve(savedA);
+            }),
+        )
+        .mockResolvedValue(savedA);
+
+      window.history.replaceState(null, '', '/?source=saved&documentId=doc-42');
+      render(<App />);
+      await screen.findByRole('status');
+
+      await user.click(screen.getByRole('button', { name: /simulate content change/i }));
+      await user.click(screen.getByRole('button', { name: /^save$/i }));
+      await waitFor(() => {
+        expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+      });
+
+      // The autosave timer fires while the manual save is still pending; its
+      // request is queued instead of silently dropped.
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole('button', { name: /simulate content change/i }));
+      releasePendingSave();
+
+      await waitFor(() => {
+        expect(saveCurrentDocument).toHaveBeenCalledTimes(2);
+      });
+      expect(saveCurrentDocument.mock.calls[1]?.[0]).toBe(bufferB);
+      await waitFor(() => {
+        expect(screen.queryByText(/^unsaved changes$/i)).not.toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a save queued behind a failed save once without looping on repeated failure', async () => {
+    const user = userEvent.setup();
+    const bufferA = new Uint8Array([1]).buffer;
+    editorSave.mockResolvedValue(bufferA);
+    let rejectPendingSave!: () => void;
+    saveCurrentDocument
+      .mockImplementationOnce(
+        () =>
+          new Promise<never>((_, rejectPromise) => {
+            rejectPendingSave = () => rejectPromise(new Error('save failed'));
+          }),
+      )
+      .mockRejectedValue(new Error('save failed'));
+
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /simulate content change/i }));
+    await user.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => {
+      expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+    });
+
+    await user.keyboard('{Control>}s{/Control}');
+    expect(saveCurrentDocument).toHaveBeenCalledTimes(1);
+
+    rejectPendingSave();
+
+    await waitFor(() => {
+      expect(saveCurrentDocument).toHaveBeenCalledTimes(2);
+    });
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.some((alert) => /failed/i.test(alert.textContent ?? ''))).toBe(true);
+    // The retried save fails too and nothing schedules a third attempt.
+    await act(async () => {});
+    expect(saveCurrentDocument).toHaveBeenCalledTimes(2);
+    // Failure keeps the document dirty for an explicit user retry.
+    expect(screen.getAllByText(/unsaved changes/i).length).toBeGreaterThan(0);
   });
 });
 
