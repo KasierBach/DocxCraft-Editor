@@ -134,4 +134,28 @@ describe('workspaceApi', () => {
     expect(text.join('')).toBe('Hello world');
     expect(fetchMock.mock.calls.at(-1)?.[1]).toMatchObject({ method: 'POST', signal: expect.any(AbortSignal) });
   });
+
+  it('a malformed SSE line does not kill the stream', async () => {
+    const chunks = [
+      'data: {"type":"text","text":"Alpha"}\n\n',
+      'data: not-json\n\n',
+      'data: {"type":"text","text":" Beta"}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    const reader = {
+      read: vi.fn()
+        .mockResolvedValueOnce({ value: new TextEncoder().encode(chunks[0]), done: false })
+        .mockResolvedValueOnce({ value: new TextEncoder().encode(chunks[1]), done: false })
+        .mockResolvedValueOnce({ value: new TextEncoder().encode(chunks[2]), done: false })
+        .mockResolvedValueOnce({ value: new TextEncoder().encode(chunks[3]), done: false })
+        .mockResolvedValueOnce({ value: undefined, done: true }),
+    };
+    fetchMock.mockResolvedValueOnce({ ok: true, body: { getReader: () => reader } });
+
+    const text: string[] = [];
+    await expect(
+      streamAiChat([{ role: 'user', content: 'hello' }], undefined, (value) => text.push(value)),
+    ).resolves.toBeUndefined();
+    expect(text.join('')).toBe('Alpha Beta');
+  });
 });

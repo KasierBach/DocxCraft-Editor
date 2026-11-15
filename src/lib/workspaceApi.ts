@@ -184,9 +184,17 @@ export async function streamAiChat(
   let pending = '';
   const consume = (line: string) => {
     if (!line.startsWith('data:')) return false;
-    const payload = JSON.parse(line.slice(5).trim()) as { type: string; text?: string };
-    if (payload.type === 'text' && payload.text) onText(payload.text);
-    return payload.type === 'done';
+    const data = line.slice(5).trim();
+    if (data === '[DONE]') return true;
+    try {
+      const payload = JSON.parse(data) as { type: string; text?: string };
+      if (payload.type === 'text' && payload.text) onText(payload.text);
+      return payload.type === 'done';
+    } catch {
+      // Malformed or split SSE payloads are skipped, mirroring the server's
+      // pipeEventStream; the stream stays alive.
+      return false;
+    }
   };
   while (true) {
     const chunk = await reader.read();

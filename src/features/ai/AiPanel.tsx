@@ -60,6 +60,7 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
             documentName,
           },
           (text) => {
+            if (controller.signal.aborted) return;
             answer += text;
             setMessages((current) => current.map((message) => (message.id === assistantId ? { ...message, text: answer } : message)));
           },
@@ -79,7 +80,7 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
             ...message,
             toolCalls: message.toolCalls?.map((call) => call.id === toolCall.id ? { ...call, status: result.success ? 'done' : 'error', result: result.success ? String(result.data ?? 'Change proposed.') : undefined, error: result.success ? undefined : String(result.error ?? 'Change failed.') } : call),
           } : message));
-          onDocumentChanged();
+          if (result.success) onDocumentChanged();
         }
       } catch (caught) {
         if (controller.signal.aborted) {
