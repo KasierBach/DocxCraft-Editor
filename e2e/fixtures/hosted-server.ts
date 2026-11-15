@@ -6,6 +6,7 @@
  * provider credentials.
  */
 import { mkdtemp } from 'node:fs/promises';
+import { createServer as createHttpServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -63,6 +64,45 @@ const stubProvider: OAuthProvider = {
   },
 };
 
+
+/**
+ * Local SSE stub standing in for the AI provider (OpenAI-compatible wire
+ * shape). Streams three events then [DONE]; a prompt containing "slow" makes
+ * the first gap 2.5s so the Stop-button journey can cut mid-stream.
+ */
+function startAiStubServer(port: number): Promise<Server> {
+  const server = createHttpServer((request, response) => {
+    response.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+    });
+    let body = '';
+    request.on('data', (chunk: Buffer) => {
+      body += String(chunk);
+    });
+    const chunks = ['Xin chào ', 'từ AI ', 'stub.'];
+    let index = 0;
+    const send = () => {
+      if (response.destroyed) return;
+      if (index < chunks.length) {
+        response.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: chunks[index] } }] })}
+
+`,
+        );
+        index += 1;
+        setTimeout(send, body.includes('slow') && index === 1 ? 2500 : 50);
+        return;
+      }
+      response.write('data: [DONE]' + String.fromCharCode(10, 10));
+      response.end();
+    };
+    request.on('end', send);
+
+  });
+  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
+}
+
 async function main() {
   const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
   const blobRoot = await mkdtemp(join(tmpdir(), 'docxcraft-hosted-e2e-'));
@@ -85,11 +125,16 @@ async function main() {
     },
     workspace: new WorkspaceService({ prisma }),
     ai: {
-      enabled: false,
+      // AI_ENABLED=true starts the local stub upstream and routes the gateway
+      // at it; the default keeps AI off for the auth/hosted journeys.
+      enabled: process.env.AI_ENABLED === 'true',
+      apiKey: 'hosted-e2e-key',
       provider: 'openai-compatible',
-      baseUrl: 'https://ai.invalid',
+      baseUrl: process.env.AI_ENABLED === 'true'
+        ? 'http://127.0.0.1:4199/v1'
+        : 'https://ai.invalid',
       model: 'stub-model',
-      maxRequestsPerHour: 0,
+      maxRequestsPerHour: Number(process.env.AI_MAX_REQUESTS_PER_HOUR ?? 10),
     },
   });
 
@@ -102,6 +147,10 @@ async function main() {
   };
   process.once('SIGINT', () => void close());
   process.once('SIGTERM', () => void close());
+}
+
+if (process.env.AI_ENABLED === 'true') {
+  void startAiStubServer(4199);
 }
 
 void main();

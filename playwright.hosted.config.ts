@@ -15,7 +15,7 @@ const databaseUrl =
 
 export default defineConfig({
   testDir: './e2e',
-  testMatch: '**/auth.hosted.spec.ts',
+  testMatch: ['**/auth.hosted.spec.ts', '**/ai-workflow.spec.ts'],
   // The hosted suite pays one cold Vite transform per worker plus multi-boot
   // flows; 60s accommodates that without touching any existing suite budget.
   timeout: 60_000,
@@ -42,6 +42,8 @@ export default defineConfig({
         TEST_DATABASE_URL: databaseUrl,
         HOST: '127.0.0.1',
         PORT: '4175',
+        AI_ENABLED: 'true',
+        AI_MAX_REQUESTS_PER_HOUR: '3',
       },
       reuseExistingServer: false,
     },
