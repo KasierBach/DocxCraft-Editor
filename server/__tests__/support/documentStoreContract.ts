@@ -96,6 +96,47 @@ export function describeDocumentStoreContract(name: string, setup: () => Promise
       ).rejects.toBeInstanceOf(DocumentConflictError);
     });
 
+    it('conflict loser retries against the current revision and both legitimate revisions survive', async () => {
+      const store = await harness.createStore();
+      const created = await store.saveNewDocument({ name: 'Retry', buffer: bytes([1]) });
+      await tick();
+
+      // A rival writer saves without a guard (last-write-wins) while the loser
+      // is still working from `created.revision`.
+      const winner = await store.updateDocument(created.id, { buffer: bytes([2]) });
+      expect(winner.revision).toBe(2);
+      await tick();
+
+      // The stale loser is rejected, and the rejected bytes must never persist.
+      await expect(
+        store.updateDocument(created.id, { buffer: bytes([9]), expectedRevision: created.revision }),
+      ).rejects.toBeInstanceOf(DocumentConflictError);
+      expect(await store.listDocumentVersions(created.id)).toHaveLength(2);
+      expect(Array.from(await store.readDocument(created.id))).toEqual([2]);
+
+      // The loser reloads the CURRENT revision and retries, as a client would.
+      const current = await store.readDocumentRecord(created.id);
+      const retry = await store.updateDocument(created.id, {
+        buffer: bytes([3]),
+        expectedRevision: current.metadata.revision,
+      });
+      expect(retry.revision).toBe(3);
+
+      // The winner's and the retry's revisions are both legitimate and v1
+      // survives: three in total under the default bounded-history rule (100).
+      const versions = await store.listDocumentVersions(created.id);
+      expect(versions).toHaveLength(3);
+      expect(
+        await Promise.all(
+          versions.map(async (version) =>
+            Array.from((await store.readDocumentVersionRecord(created.id, version.id)).buffer),
+          ),
+        ),
+      ).toEqual([[3], [2], [1]]);
+      expect(Array.from(await store.readDocument(created.id))).toEqual([3]);
+      expect((await store.listDocuments())[0]?.versionCount).toBe(3);
+    });
+
     it('records last-opened time when reading with markOpened', async () => {
       const store = await harness.createStore();
       const created = await store.saveNewDocument({ name: 'Opened', buffer: bytes([1]) });
