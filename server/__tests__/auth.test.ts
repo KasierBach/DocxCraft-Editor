@@ -11,6 +11,7 @@ import {
   verifyPassphrase,
   verifySessionToken,
 } from '../auth.ts';
+import { clearCookie, serializeCookie } from '../cookies.ts';
 
 const PASSPHRASE = 'correct horse battery staple';
 
@@ -109,5 +110,42 @@ describe('session cookies', () => {
 
     expect(cleared).toContain(`${SESSION_COOKIE_NAME}=;`);
     expect(cleared).toContain('Max-Age=0');
+  });
+});
+
+// Hosted variant (server/cookies.ts) differs from the self-host Strict cookies
+// above: serializeCookie emits exactly
+// `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}`
+// plus `; Secure` only when secure, and clearCookie emits
+// `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`.
+// The hosted routes use the same 'docxcraft_session' cookie name as auth.ts.
+describe('hosted session cookies (SameSite=Lax variant)', () => {
+  it('marks the cookie HttpOnly and SameSite=Lax with the given max age', () => {
+    const cookie = serializeCookie(SESSION_COOKIE_NAME, 'token', {
+      secure: false,
+      maxAgeSeconds: 3600,
+    });
+
+    expect(cookie).toContain(`${SESSION_COOKIE_NAME}=token`);
+    expect(cookie).toContain('Path=/');
+    expect(cookie).toContain('HttpOnly');
+    expect(cookie).toContain('SameSite=Lax');
+    expect(cookie).toContain('Max-Age=3600');
+    expect(cookie).not.toContain('Secure');
+  });
+
+  it('adds the Secure flag only when secure is requested', () => {
+    expect(
+      serializeCookie(SESSION_COOKIE_NAME, 'token', { secure: true, maxAgeSeconds: 3600 }),
+    ).toContain('Secure');
+    expect(
+      serializeCookie(SESSION_COOKIE_NAME, 'token', { secure: false, maxAgeSeconds: 3600 }),
+    ).not.toContain('Secure');
+  });
+
+  it('clears the cookie with an empty value and an expired max age', () => {
+    const cleared = clearCookie(SESSION_COOKIE_NAME);
+
+    expect(cleared).toBe(`${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
   });
 });
