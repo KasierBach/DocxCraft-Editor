@@ -18,15 +18,42 @@ export default defineConfig({
     globals: true,
     setupFiles: './src/test/setup.ts',
     testTimeout: 15000,
-    // The default pools (threads/forks) fail to inject the test context in
-    // this workspace because the directory name contains a space ("Docx
-    // Editor"); vmThreads keeps the runner functional.
-    pool: 'vmThreads',
-    // jsdom environment setup is the dominant cost and thrashes when many
-    // workers build environments at once, so keep concurrency modest.
-    maxWorkers: 2,
+    // The default pools fail to inject the test context in this workspace
+    // because the directory name contains a space ("Docx Editor"); vmThreads
+    // keeps the jsdom runner functional. The server/scripts suites do not hit
+    // that context-injection failure and must run under plain forks instead:
+    // their dependency chain pulls pure-ESM packages (glob 14,
+    // content-disposition 3 via @fastify/static) whose require() the vm pool
+    // on Node 22 cannot service, while the forks pool loads them natively.
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'web',
+          include: ['src/**/*.{test,spec}.{ts,tsx}'],
+          pool: 'vmThreads',
+          css: false,
+          // jsdom environment setup is the dominant cost and thrashes when
+          // many workers build environments at once, so keep concurrency
+          // modest.
+          maxWorkers: 2,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'node',
+          include: ['{server,scripts}/**/*.{test,spec}.{ts,tsx}'],
+          pool: 'forks',
+          css: false,
+          maxWorkers: 2,
+        },
+      },
+    ],
+    // css:false must live inside each project: Vitest 5's inline projects do
+    // not reliably inherit the root test.css option, and without it the
+    // vmThreads project fails to transform node_modules CSS (prosemirror-view).
     exclude: ['**/node_modules/**', '**/dist/**', '**/e2e/**', '.kilo/**'],
-    css: false,
     coverage: {
       provider: 'v8',
       reporter: ['text', 'html', 'lcov'],
