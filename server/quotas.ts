@@ -14,14 +14,14 @@ export type QuotaLimits = {
 
 /**
  * Enforces per-owner limits before a write. `extraBytes` is the size about to be
- * added; `countLimit` is skipped for updates, which replace rather than add a
- * document.
+ * added; updates exclude the replaced document's current size. Historical
+ * versions are not counted. `countLimit` is skipped for updates.
  */
 export async function assertWithinQuota(
   store: DocumentStorePort,
   quotas: QuotaLimits | undefined,
   extraBytes: number,
-  options: { countLimit: boolean },
+  options: { countLimit: boolean; replacingDocumentId?: string },
 ) {
   if (!quotas) return;
 
@@ -31,7 +31,10 @@ export async function assertWithinQuota(
   }
 
   const usedBytes = documents.reduce((total, document) => total + document.sizeInBytes, 0);
-  if (usedBytes + extraBytes > quotas.maxStorageBytes) {
+  const replacedBytes = options.replacingDocumentId
+    ? documents.find((document) => document.id === options.replacingDocumentId)?.sizeInBytes ?? 0
+    : 0;
+  if (usedBytes - replacedBytes + extraBytes > quotas.maxStorageBytes) {
     throw new QuotaExceededError('Storage limit reached.');
   }
 }

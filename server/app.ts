@@ -801,7 +801,7 @@ function registerDocumentRoutes(
   const assertWithinQuota = (
     scoped: DocumentStorePort,
     extraBytes: number,
-    options: { countLimit: boolean },
+    options: { countLimit: boolean; replacingDocumentId?: string },
   ) => checkQuota(scoped, quotas, extraBytes, options);
 
   app.get('/api/documents', async (request, reply) => {
@@ -870,7 +870,7 @@ function registerDocumentRoutes(
     if (!scope) return reply;
     const { documentId } = parseWithSchema(documentIdParamsSchema, request.params);
     const buffer = await readDocumentBuffer(request.body);
-    await assertWithinQuota(scope.store, buffer.byteLength, { countLimit: false });
+    await assertWithinQuota(scope.store, buffer.byteLength, { countLimit: false, replacingDocumentId: documentId });
     const document = await scope.store.updateDocument(documentId, {
       name: readDocumentName(request.headers as Record<string, unknown>),
       buffer,

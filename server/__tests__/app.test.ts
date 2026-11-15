@@ -89,6 +89,108 @@ describe('buildDocumentApiApp', () => {
     }
   });
 
+  it.each([
+    { label: 'same size at capacity', previousLength: 4, nextLength: 4, headroom: 0, status: 200 },
+    { label: 'shrink at capacity', previousLength: 4, nextLength: 3, headroom: 0, status: 200 },
+    { label: 'grow exactly to capacity', previousLength: 4, nextLength: 5, headroom: 1, status: 200 },
+    { label: 'grow one byte beyond capacity', previousLength: 4, nextLength: 5, headroom: 0, status: 413 },
+    { label: 'same size while already over capacity', previousLength: 4, nextLength: 4, headroom: -1, status: 413 },
+    { label: 'shrink back under capacity', previousLength: 4, nextLength: 2, headroom: -1, status: 200 },
+  ])('replacement quota: $label', async ({ previousLength, nextLength, headroom, status }) => {
+    const storageDirectory = await mkdtemp(path.join(tmpdir(), 'docx-editor-replacement-'));
+    tempDirectories.push(storageDirectory);
+    const store = createDocumentStore({ rootDirectory: storageDirectory });
+    const previous = await docxPayload(Array(previousLength).fill(1));
+    const next = await docxPayload(Array(nextLength).fill(2));
+    const otherBytes = await docxPayload(Array(9).fill(3));
+    const original = await store.saveNewDocument({ name: 'original.docx', buffer: previous });
+    const other = await store.saveNewDocument({ name: 'other.docx', buffer: otherBytes });
+    const before = await store.listDocuments();
+    const versions = await store.listDocumentVersions(original.id);
+    const otherVersions = await store.listDocumentVersions(other.id);
+    const app = buildDocumentApiApp({
+      store,
+      quotas: { maxDocuments: 2, maxStorageBytes: previous.byteLength + otherBytes.byteLength + headroom },
+    });
+    try {
+      const response = await app.inject({
+        method: 'PUT', url: `/api/documents/${original.id}`, payload: next,
+        headers: { 'content-type': 'application/octet-stream', 'x-document-name': 'original.docx', 'if-match': '1' },
+      });
+      expect(response.statusCode).toBe(status);
+      expect(await store.readDocument(other.id)).toEqual(otherBytes);
+      expect(await store.listDocumentVersions(other.id)).toEqual(otherVersions);
+      expect((await store.listDocuments()).find(({ id }) => id === other.id)).toEqual(other);
+      expect((await store.readDocumentVersionRecord(original.id, versions[0]!.id)).buffer).toEqual(previous);
+      if (status === 413) {
+        expect(await store.readDocument(original.id)).toEqual(previous);
+        expect(await store.listDocumentVersions(original.id)).toEqual(versions);
+        expect(await store.listDocuments()).toEqual(before);
+        return;
+      }
+
+      expect(response.json()).toMatchObject({ id: original.id, name: 'original.docx', sizeInBytes: next.byteLength, revision: 2, versionCount: 2 });
+      expect(await store.readDocument(original.id)).toEqual(next);
+      expect(await store.listDocuments()).toHaveLength(2);
+      expect(await store.listDocumentVersions(original.id)).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    { headroom: 2, status: 413 },
+    { headroom: 3, status: 200 },
+    { headroom: 4, status: 200 },
+  ])('historical replacement quota with $headroom bytes of headroom', async ({ headroom, status }) => {
+    const storageDirectory = await mkdtemp(path.join(tmpdir(), 'docx-editor-version-quota-'));
+    tempDirectories.push(storageDirectory);
+    const store = createDocumentStore({ rootDirectory: storageDirectory });
+    const historical = await docxPayload([1, 2, 3, 4, 5]);
+    const current = await docxPayload([6, 7]);
+    const otherBytes = await docxPayload(Array(9).fill(8));
+    const original = await store.saveNewDocument({ name: 'original.docx', buffer: historical });
+    const [historicalVersion] = await store.listDocumentVersions(original.id);
+    await store.updateDocument(original.id, { buffer: current });
+    const other = await store.saveNewDocument({ name: 'other.docx', buffer: otherBytes });
+    const before = await store.listDocuments();
+    const versions = await store.listDocumentVersions(original.id);
+    const app = buildDocumentApiApp({
+      store,
+      quotas: { maxDocuments: 2, maxStorageBytes: current.byteLength + otherBytes.byteLength + headroom },
+    });
+    try {
+      const downloaded = await app.inject({ method: 'GET', url: `/api/documents/${original.id}/versions/${historicalVersion!.id}/content` });
+      expect(downloaded.statusCode).toBe(200);
+      expect(downloaded.rawPayload).toEqual(historical);
+      const response = await app.inject({
+        method: 'PUT', url: `/api/documents/${original.id}`, payload: downloaded.rawPayload,
+        headers: { 'content-type': 'application/octet-stream', 'x-document-name': 'original.docx', 'if-match': '2' },
+      });
+      expect(response.statusCode).toBe(status);
+      expect(await store.readDocument(other.id)).toEqual(otherBytes);
+      expect((await store.listDocuments()).find(({ id }) => id === other.id)).toEqual(other);
+      for (const version of versions) {
+        expect((await store.readDocumentVersionRecord(original.id, version.id)).buffer).toEqual(
+          version.id === historicalVersion!.id ? historical : current,
+        );
+      }
+      if (status === 413) {
+        expect(await store.readDocument(original.id)).toEqual(current);
+        expect(await store.listDocumentVersions(original.id)).toEqual(versions);
+        expect(await store.listDocuments()).toEqual(before);
+        return;
+      }
+
+      expect(response.json()).toMatchObject({ id: original.id, name: 'original.docx', sizeInBytes: historical.byteLength, revision: 3, versionCount: 3 });
+      expect(await store.readDocument(original.id)).toEqual(historical);
+      expect(await store.listDocuments()).toHaveLength(2);
+      expect(await store.listDocumentVersions(original.id)).toHaveLength(3);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('rejects local-header substitution without creating or updating document/version state', async () => {
     const app = await createApp();
     const good = await docxPayload([1, 2, 3]);
