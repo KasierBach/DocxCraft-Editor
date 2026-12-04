@@ -213,6 +213,8 @@ async function main() {
   const app = buildDocumentApiApp({
     store,
     staticDir: '',
+    // All browser fixtures share loopback. Production rate limiting is covered separately.
+    rateLimitMaxRequests: false,
     accounts: {
       accounts: new AccountService({ prisma }),
       sessions: new SessionService({ prisma, ttlMs: 60 * 60_000 }),

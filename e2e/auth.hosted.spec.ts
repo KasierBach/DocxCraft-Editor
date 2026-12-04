@@ -71,10 +71,16 @@ async function typeIntoEditor(page: Page, text: string): Promise<void> {
 }
 
 async function makeHostedRecoveryDraft(page: Page, text: string) {
-  await page.goto('/app');
+  const [session] = await Promise.all([
+    page.waitForResponse((response) => new URL(response.url()).pathname === '/api/auth/session' &&
+      response.request().method() === 'GET', { timeout: 15_000 }),
+    page.goto('/app'),
+  ]);
+  expect(session.status(), 'The hosted recovery flow requires a verified session before editing.').toBe(200);
   await typeIntoEditor(page, text);
   await page.getByRole('button', { name: 'More actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings(?:[/?#]|$)/);
   await page.getByRole('link', { name: 'Data', exact: true }).click();
   await expect(page.getByRole('link', { name: 'Restore in the editor', exact: true })).toHaveCount(1);
 }
