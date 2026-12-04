@@ -114,6 +114,27 @@ describe('Header action menus', () => {
     await waitFor(() => expect(screen.getAllByRole('menuitem')[0]).toHaveFocus());
   });
 
+  it('keeps the Documentation item focused when the menu focus frame runs late', async () => {
+    const { user, onShowDocs } = renderHeader();
+    const requestFrame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValueOnce(1);
+    try {
+      const trigger = screen.getByRole('button', { name: 'More actions' });
+      act(() => trigger.focus());
+      fireEvent.click(trigger);
+      const documentation = screen.getByRole('menuitem', { name: 'Documentation' });
+      act(() => documentation.focus());
+
+      const [focusFrame] = requestFrame.mock.calls[0];
+      act(() => focusFrame(0));
+
+      expect(documentation).toHaveFocus();
+      await user.keyboard('{Enter}');
+      expect(onShowDocs).toHaveBeenCalledTimes(1);
+    } finally {
+      requestFrame.mockRestore();
+    }
+  });
+
   it.each(['Export', 'More actions'])('keeps %s usable when SDK focus arrives after the menu opens', async (menuName) => {
     const { user } = renderHeader();
     const trigger = screen.getByRole('button', { name: menuName });

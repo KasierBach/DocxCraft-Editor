@@ -156,9 +156,9 @@ function HeaderComponent({
 
     const menuRef = openMenu === 'export' ? exportMenuRef : utilityMenuRef;
     const frameId = window.requestAnimationFrame(() => {
-      menuRef.current
-        ?.querySelector<HTMLButtonElement>('[role="menuitem"]')
-        ?.focus();
+      const menu = menuRef.current?.querySelector('[role="menu"]');
+      if (!menu || menu.contains(document.activeElement)) return;
+      menu.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
     });
 
     return () => window.cancelAnimationFrame(frameId);
