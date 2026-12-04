@@ -1,7 +1,8 @@
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ComponentType } from 'react';
 import { DocxEditor, type DocxEditorRef } from '@eigenpal/docx-editor-react';
 import type { Document } from '@eigenpal/docx-editor-core';
 import type { SelectionState } from '@eigenpal/docx-editor-core/prosemirror';
+import '@eigenpal/docx-editor-react/styles.css';
 
 import { Header } from './components/layout/Header';
 import { RightSidebar } from './components/layout/RightSidebar';
@@ -15,15 +16,17 @@ import { GuestBanner } from './features/auth/GuestBanner';
 import { AiPanel } from './features/ai/AiPanel';
 import { logout } from './lib/documentApi';
 import { useAuthGate } from './features/auth/AuthGateContext';
+import type { EditorNavigationGuardProps } from './features/auth/EditorNavigationGuard';
 import { createDemoDocument } from './demoDocument';
 import { useAnchors } from './hooks/useAnchors';
 import { useApiStatus } from './hooks/useApiStatus';
-import { useAutosave } from './hooks/useAutosave';
 import { useDocumentCommands } from './hooks/useDocumentCommands';
+import { useDocumentSaves } from './hooks/useDocumentSaves';
+import { useFitEditorWidth } from './hooks/useFitEditorWidth';
 import { useTheme } from './hooks/useTheme';
 import { useDocumentLibrary } from './hooks/useDocumentLibrary';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
-import { useRecoveryDraft } from './hooks/useRecoveryDraft';
+import { useRecoveryDraft, type RecoveryCheckpointResult } from './hooks/useRecoveryDraft';
 import { useToastManager } from './hooks/useToastManager';
 import { useTranslation } from './i18n';
 import { editorVi } from './i18n/editor/vi';
@@ -35,7 +38,7 @@ import { convertToMarkdown, downloadMarkdown } from './lib/exportUtils';
 import { COMPACT_LAYOUT_MEDIA_QUERY } from './lib/layoutConstants';
 import { flashParagraphHighlight } from './lib/flashHighlight';
 import { scanForMedia, type MediaItem } from './lib/mediaScanner';
-import type { RecoverySnapshot } from './lib/recoveryStore';
+import { clearRecoverySnapshot, sameRecoverySlot, type RecoverySnapshot } from './lib/recoveryStore';
 import { resolveActiveAnchorId } from './lib/resolveActiveAnchor';
 import './styles/components/modals.css';
 import './styles/components/command-palette.css';
@@ -43,10 +46,11 @@ import './styles/components/ai-panel.css';
 import './styles/layout/status-bar.css';
 import './styles/layout/breadcrumbs.css';
 
-type EditorSource =
+type EditorSource = (
   | { kind: 'sample'; name: string; document: Document }
   | { kind: 'local-file'; name: string; buffer: ArrayBuffer }
-  | { kind: 'saved-document'; name: string; documentId: string; buffer: ArrayBuffer };
+  | { kind: 'saved-document'; name: string; documentId: string; buffer: ArrayBuffer }
+) & { restoredDraft?: RecoverySnapshot };
 
 type ShortcutSpec = {
   id: string;
@@ -122,16 +126,18 @@ function areAnchorsEqual(currentAnchors: AnchorTarget[], nextAnchors: AnchorTarg
   return true;
 }
 
-export default function App() {
+type AppProps = {
+  NavigationGuard?: ComponentType<EditorNavigationGuardProps>;
+};
 
+export default function App({ NavigationGuard }: AppProps) {
   const editorRef = useRef<DocxEditorRef>(null);
   const editorHostRef = useRef<HTMLDivElement>(null);
   const refreshTimerRef = useRef<number | null>(null);
   const lastSelectionStateRef = useRef<SelectionState | null>(null);
   const sourceEpochRef = useRef(0);
   const editRevisionRef = useRef(0);
-  const savePendingRef = useRef(false);
-  const { isAuthGated, openPage, openLibrary, openSettings, openSignIn, providers, isAnonymous } =
+  const { isAuthGated, openPage, openLibrary, openSettings, openSignIn, providers, isAnonymous, recoveryScope = 'local' } =
     useAuthGate();
   const { language, t } = useTranslation();
 
@@ -155,6 +161,7 @@ export default function App() {
   const lastVersionErrorRef = useRef<string | null>(null);
   const flashHighlightCancelRef = useRef<(() => void) | null>(null);
 
+  const editorPathname = useMemo(() => window.location.pathname, []);
   const initialDeepLink = useMemo(() => readDeepLink(window.location.search), []);
   // Read once: persist() hydrates synchronously from localStorage, so the store
   // already holds the previous session's document during the first render.
@@ -164,6 +171,7 @@ export default function App() {
   // explicit load replaces that input; otherwise it would reparse older bytes.
   const [editorInput, setEditorInput] = useState(source);
   const [editorKey, setEditorKey] = useState(0);
+  useFitEditorWidth(editorHostRef, editorRef, editorKey);
   const [pendingDeepLinkParaId, setPendingDeepLinkParaId] = useState<string | null>(
     initialDeepLink.paraId,
   );
@@ -173,6 +181,25 @@ export default function App() {
   const [showShortcutHelp, setShowShortcutHelp] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showAiPanel, setShowAiPanel] = useState(false);
+  const assistantTriggerRef = useRef<HTMLElement | null>(null);
+  const setAssistantOpen = useCallback((open: boolean) => {
+    if (open && document.activeElement instanceof HTMLElement) {
+      assistantTriggerRef.current = document.activeElement;
+    }
+    setShowAiPanel(open);
+  }, []);
+
+  useEffect(() => {
+    if (!showAiPanel) return;
+    const trigger = assistantTriggerRef.current;
+    const frame = requestAnimationFrame(() => {
+      editorHostRef.current?.querySelector<HTMLElement>('.ai-panel__toolbar button')?.focus({ preventScroll: true });
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    };
+  }, [showAiPanel]);
   const showSidebar = useAppStore((state) => state.showSidebar);
   const setShowSidebar = useAppStore((state) => state.setShowSidebar);
   const showInfo = useAppStore((state) => state.showInfo);
@@ -249,19 +276,35 @@ export default function App() {
 
   const recoveryAutosaveDelayMs = source.kind === 'saved-document' ? 5000 : 2500;
 
-  const { recoverySnapshot, discardRecovery } = useRecoveryDraft({
+  const { recoverySnapshot: offeredDraft, discardRecovery, checkpointRecovery } = useRecoveryDraft({
     sourceKind: source.kind,
     documentId: currentDocumentId,
     documentName,
     activeParaId,
     isDirty,
     getBuffer: getEditorBuffer,
+    scope: recoveryScope,
+    restoredDraft: source.restoredDraft,
     autosaveDelayMs: recoveryAutosaveDelayMs,
   });
+  const recoverySnapshot = offeredDraft && source.restoredDraft &&
+    sameRecoverySlot(offeredDraft, source.restoredDraft) && offeredDraft.savedAt === source.restoredDraft.savedAt
+    ? null
+    : offeredDraft;
+
+  const checkpointDraft = useCallback(async (): Promise<RecoveryCheckpointResult> => {
+    const sourceEpoch = sourceEpochRef.current;
+    const editRevision = editRevisionRef.current;
+    const result = await checkpointRecovery();
+    if (sourceEpoch !== sourceEpochRef.current || editRevision !== editRevisionRef.current) {
+      return 'retry';
+    }
+    return result;
+  }, [checkpointRecovery]);
 
   const confirmDiscardChanges = useCallback(() => {
-    return !isDirty || window.confirm('Discard the unsaved changes in the current document?');
-  }, [isDirty]);
+    return !isDirty || window.confirm(t('app.discardUnsaved'));
+  }, [isDirty, t]);
 
   useEffect(() => {
     if (!isDirty) return;
@@ -417,6 +460,7 @@ export default function App() {
         name,
         documentId,
         buffer,
+        restoredDraft: currentSource.restoredDraft,
       };
     });
   }, []);
@@ -442,6 +486,7 @@ export default function App() {
           name: snapshot.documentName,
           documentId: snapshot.documentId,
           buffer: snapshot.buffer,
+          restoredDraft: snapshot,
         });
         setCurrentDraft({
           name: snapshot.documentName,
@@ -453,6 +498,7 @@ export default function App() {
           kind: 'local-file',
           name: snapshot.documentName,
           buffer: snapshot.buffer,
+          restoredDraft: snapshot,
         });
         setCurrentDraft({
           name: snapshot.documentName,
@@ -462,14 +508,13 @@ export default function App() {
 
       setPendingDeepLinkParaId(snapshot.activeParaId);
       setIsDirty(true);
-      discardRecovery();
 
       const message = t('app.restoredWork', { name: snapshot.documentName });
 
       setStatusMessage(message);
       pushToast('info', message);
     },
-    [discardRecovery, loadEditorSource, pushToast, refreshVersions, setCurrentDraft, t],
+    [loadEditorSource, pushToast, refreshVersions, setCurrentDraft, t],
   );
 
   useEffect(() => {
@@ -596,6 +641,9 @@ export default function App() {
   }, [setShowInfo, setShowSidebar]);
 
   useEffect(() => {
+    // History can already point to the destination while the editor is still mounted.
+    if (window.location.pathname !== editorPathname) return;
+
     // Derived from the editor's own source, not from the library's
     // currentDocumentId: the deep-link restore sets `source` without setting the
     // library draft, so mixing the two rewrote a saved document's link as
@@ -607,10 +655,11 @@ export default function App() {
     });
 
     if (nextSearch !== window.location.search) {
-      const nextUrl = `${window.location.pathname}${nextSearch}`;
-      window.history.replaceState(null, '', nextUrl);
+      const nextUrl = `${editorPathname}${nextSearch}`;
+      // Keep the router's history index so it can hold and replay Back.
+      window.history.replaceState(window.history.state, '', nextUrl);
     }
-  }, [activeParaId, sourceDocumentId, sourceKindForUrl]);
+  }, [activeParaId, editorPathname, sourceDocumentId, sourceKindForUrl]);
 
   const handleDocumentNameChange = useCallback(
     (name: string) => {
@@ -738,149 +787,28 @@ export default function App() {
       // export began. Keep those edits and their recovery snapshot intact.
       if (editRevision !== editRevisionRef.current) return;
       void discardRecovery({ sourceKind: source.kind, documentId: currentDocumentId, documentName });
+      if (source.restoredDraft) {
+        void clearRecoverySnapshot(source.restoredDraft, recoveryScope).catch(() => undefined);
+      }
       setIsDirty(false);
     },
-    [currentDocumentId, discardRecovery, documentName, rememberSavedSource, source.kind],
+    [currentDocumentId, discardRecovery, documentName, recoveryScope, rememberSavedSource, source.kind, source.restoredDraft],
   );
 
-  // A save request that arrives while another save is in flight must not be
-  // dropped: once the flight settles, the newest edits still need their own
-  // save. One queued request is honoured after the settle; 'manual' keeps the
-  // user's Save feedback and 'autosave' stays quiet.
-  const saveTrailingRequestRef = useRef<'manual' | 'autosave' | null>(null);
-
-  const handleSaveDocument = useCallback(async () => {
-    if (isSaving || savePendingRef.current) {
-      if (saveTrailingRequestRef.current === null || saveTrailingRequestRef.current === 'autosave') {
-        saveTrailingRequestRef.current = 'manual';
-      }
-      return;
-    }
-    savePendingRef.current = true;
-    const sourceEpoch = sourceEpochRef.current;
-    const editRevision = editRevisionRef.current;
-
-    try {
-      const buffer = await getEditorBuffer();
-      if (sourceEpoch !== sourceEpochRef.current) return;
-      if (!buffer) {
-        setStatusMessage(t('app.saveFailed'));
-        pushToast('error', t('app.noBuffer'));
-        return;
-      }
-
-      const savedDocument = await runCommand('app.commandSave', () => saveCurrentDocument(buffer), {
-        successMessage: (result) =>
-          source.kind === 'saved-document'
-            ? t('app.savedChanges', { name: result.name })
-            : t('app.savedToLibrary', { name: result.name }),
-      });
-      if (!savedDocument) return;
-
-      applySavedDocument(savedDocument, buffer, sourceEpoch, editRevision);
-    } finally {
-      savePendingRef.current = false;
-    }
-  }, [
-    applySavedDocument,
-    getEditorBuffer,
-    isSaving,
-    pushToast,
-    runCommand,
-    saveCurrentDocument,
-    source.kind,
-  t]);
-
-  /**
-   * Quiet autosave: no toast, because it fires every few seconds. Failures are
-   * reported through the status bar and the library's error state.
-   */
-  const handleAutosave = useCallback(async () => {
-    if (isSaving || savePendingRef.current) {
-      if (saveTrailingRequestRef.current === null) {
-        saveTrailingRequestRef.current = 'autosave';
-      }
-      return;
-    }
-    savePendingRef.current = true;
-    const sourceEpoch = sourceEpochRef.current;
-    const editRevision = editRevisionRef.current;
-
-    try {
-      const buffer = await getEditorBuffer();
-      if (!buffer || sourceEpoch !== sourceEpochRef.current) return;
-
-      const savedDocument = await saveCurrentDocument(buffer);
-      applySavedDocument(savedDocument, buffer, sourceEpoch, editRevision);
-      if (sourceEpoch === sourceEpochRef.current && editRevision === editRevisionRef.current) {
-        setStatusMessage(t('app.savedChanges', { name: savedDocument.name }));
-      }
-    } catch {
-      if (sourceEpoch === sourceEpochRef.current) setStatusMessage(t('app.saveFailed'));
-    } finally {
-      savePendingRef.current = false;
-    }
-  }, [applySavedDocument, getEditorBuffer, isSaving, saveCurrentDocument, t]);
-
-  // Only an already-saved document autosaves: creating a document on the user's
-  // behalf from the sample or a local file would be a surprise, so their first
-  // save stays explicit and autosave takes over afterwards.
-  useAutosave({
-    enabled: source.kind === 'saved-document',
-    isDirty,
-    save: handleAutosave,
-  });
-
-  // Consume one queued save request once the save flight has settled. A clean
-  // document means the settled save already persisted this buffer, so running
-  // the queued request would only duplicate those bytes. An autosave request
-  // belongs to the document that was open when it was queued, so it is dropped
-  // if that document is no longer the autosave-enabled saved document.
-  useEffect(() => {
-    const queuedKind = saveTrailingRequestRef.current;
-    if (isSaving || queuedKind === null) return;
-    saveTrailingRequestRef.current = null;
-    if (!isDirty) return;
-    if (queuedKind === 'autosave' && source.kind !== 'saved-document') return;
-    const queuedSave = queuedKind === 'autosave' ? handleAutosave : handleSaveDocument;
-    void queuedSave();
-  }, [handleAutosave, handleSaveDocument, isDirty, isSaving, source.kind]);
-
-  const handleSaveAsDocument = useCallback(async () => {
-    if (isSaving || savePendingRef.current) return;
-    savePendingRef.current = true;
-    const sourceEpoch = sourceEpochRef.current;
-    const editRevision = editRevisionRef.current;
-
-    try {
-      const buffer = await getEditorBuffer();
-      if (sourceEpoch !== sourceEpochRef.current) return;
-      if (!buffer) {
-        setStatusMessage(t('app.saveAsFailed'));
-        pushToast('error', t('app.noBuffer'));
-        return;
-      }
-
-      const savedDocument = await runCommand(
-        'app.commandSaveAs',
-        () => saveCurrentDocument(buffer, { asNew: true, name: documentName }),
-        { successMessage: (result) => t('app.savedAsNew', { name: result.name }) },
-      );
-      if (!savedDocument) return;
-
-      applySavedDocument(savedDocument, buffer, sourceEpoch, editRevision);
-    } finally {
-      savePendingRef.current = false;
-    }
-  }, [
-    applySavedDocument,
+  const { handleSaveDocument, handleSaveAsDocument } = useDocumentSaves({
+    sourceKind: source.kind,
     documentName,
-    getEditorBuffer,
+    isDirty,
     isSaving,
-    pushToast,
-    runCommand,
+    sourceEpochRef,
+    editRevisionRef,
+    getEditorBuffer,
     saveCurrentDocument,
-  t]);
+    runCommand,
+    pushToast,
+    setStatusMessage,
+    applySavedDocument,
+  });
 
   const handleDownloadCurrent = useCallback(async () => {
     const buffer = await getEditorBuffer();
@@ -1233,6 +1161,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {NavigationGuard && <NavigationGuard isDirty={isDirty} checkpointDraft={checkpointDraft} />}
       <Header
         showSidebar={showSidebar}
         onToggleSidebar={handleToggleSidebar}
@@ -1264,7 +1193,7 @@ export default function App() {
         onShowHome={() => openPage('landing')}
         onShowLibrary={openLibrary}
         onShowSettings={openSettings}
-        onShowAssistant={() => setShowAiPanel(true)}
+        onShowAssistant={() => setAssistantOpen(true)}
         onShowSignIn={openSignIn}
         signInProviders={providers}
         isAnonymous={isAnonymous}
@@ -1322,7 +1251,7 @@ export default function App() {
               agentPanel={{
                 title: t('header.aiAssistant'),
                 open: showAiPanel,
-                onOpenChange: setShowAiPanel,
+                onOpenChange: setAssistantOpen,
                 render: ({ close }) => (
                   <AiPanel
                     editorRef={editorRef}
@@ -1333,10 +1262,7 @@ export default function App() {
                       setStatusMessage(t('app.unsavedChanges'));
                       scheduleAnchorRefresh();
                     }}
-                    close={() => {
-                      setShowAiPanel(false);
-                      close();
-                    }}
+                    close={close}
                   />
                 ),
               }}

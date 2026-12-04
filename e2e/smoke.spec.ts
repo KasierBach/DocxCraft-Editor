@@ -1,8 +1,9 @@
+import { API_ORIGIN } from './fixtures/apiOrigin';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from './fixtures/documents';
 
 test('API health is available', async ({ request }) => {
-  const response = await request.get('http://127.0.0.1:4175/api/health');
+  const response = await request.get(`${API_ORIGIN}/api/health`);
   expect(response.ok()).toBeTruthy();
   await expect(response.json()).resolves.toMatchObject({ status: 'ok' });
 });
@@ -10,11 +11,11 @@ test('API health is available', async ({ request }) => {
 test('API document lifecycle works end to end', async ({ request, documents }) => {
   const { id } = await documents.create(documents.name('lifecycle'), 'Lifecycle content');
 
-  const content = await request.get(`http://127.0.0.1:4175/api/documents/${id}/content`);
+  const content = await request.get(`${API_ORIGIN}/api/documents/${id}/content`);
   expect(content.status()).toBe(200);
-  const renamed = await request.patch(`http://127.0.0.1:4175/api/documents/${id}`, { data: { name: documents.name('renamed') } });
+  const renamed = await request.patch(`${API_ORIGIN}/api/documents/${id}`, { data: { name: documents.name('renamed') } });
   expect(renamed.status()).toBe(200);
-  const duplicate = await request.post(`http://127.0.0.1:4175/api/documents/${id}/duplicate`);
+  const duplicate = await request.post(`${API_ORIGIN}/api/documents/${id}/duplicate`);
   const duplicateId = (await duplicate.json()).id as string;
   documents.own(duplicateId);
   expect(duplicate.status()).toBe(201);

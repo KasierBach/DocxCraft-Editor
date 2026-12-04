@@ -7,7 +7,7 @@ import { listWorkspaceNotifications, markWorkspaceNotificationsRead } from '../.
 const NOTIFICATIONS_KEY = ['workspace', 'notifications'];
 
 export function NotificationsSection() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const queryClient = useQueryClient();
   const query = useQuery({ queryKey: NOTIFICATIONS_KEY, queryFn: listWorkspaceNotifications });
   const markRead = useMutation({
@@ -50,7 +50,7 @@ export function NotificationsSection() {
             <li key={notification.id} className="profile-list__row">
               <div className="profile-list__main">
                 <span className="profile-list__name">{notification.type}</span>
-                <span className="profile-list__meta">{formatDateTime(notification.createdAt)}</span>
+                <span className="profile-list__meta">{formatDateTime(notification.createdAt, language)}</span>
               </div>
               {!notification.readAt && <span className="profile-chip">{t('profile.unread')}</span>}
             </li>

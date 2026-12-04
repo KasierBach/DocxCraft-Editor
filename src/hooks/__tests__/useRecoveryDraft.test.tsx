@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useRecoveryDraft } from '../useRecoveryDraft';
-import { clearRecoverySnapshot, listRecoverySnapshots } from '../../lib/recoveryStore';
+import { clearRecoverySnapshot, listRecoverySnapshots, saveRecoverySnapshot, type RecoverySnapshot } from '../../lib/recoveryStore';
 import * as recoveryStore from '../../lib/recoveryStore';
 
 describe('useRecoveryDraft', () => {
@@ -14,6 +14,27 @@ describe('useRecoveryDraft', () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     await clearRecoverySnapshot();
+  });
+
+  it('retires a restored draft in the old slot only after its replacement is written', async () => {
+    const original: RecoverySnapshot = {
+      sourceKind: 'sample', documentId: null, documentName: 'Draft.docx',
+      activeParaId: null, savedAt: '2026-10-04T01:00:00.000Z', buffer: new Uint8Array([1]).buffer,
+    };
+    await saveRecoverySnapshot(original);
+    const latest = new Uint8Array([2]).buffer;
+    const getBuffer = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(latest);
+    const { result } = renderHook(() => useRecoveryDraft({
+      sourceKind: 'local-file', documentId: null, documentName: 'Draft.docx',
+      activeParaId: null, isDirty: true, getBuffer, restoredDraft: original,
+    }));
+    await act(async () => { expect(await result.current.checkpointRecovery()).toBe('failed'); });
+    expect(await listRecoverySnapshots()).toEqual([original]);
+
+    await act(async () => { expect(await result.current.checkpointRecovery()).toBe('saved'); });
+    expect(await listRecoverySnapshots()).toEqual([
+      expect.objectContaining({ sourceKind: 'local-file', buffer: latest }),
+    ]);
   });
 
   it('autosaves a recovery snapshot after the delay when dirty', async () => {

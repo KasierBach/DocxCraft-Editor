@@ -5,6 +5,7 @@ import type {
   SavedDocumentVersionRecord,
   ReadDocumentOptions,
 } from '../shared/types.js';
+import type { QuotaLimits } from './quotas.ts';
 
 export type {
   SavedDocumentSummary,
@@ -17,12 +18,14 @@ export type {
 export type SaveDocumentInput = {
   name: string;
   buffer: Uint8Array;
+  quotas?: QuotaLimits;
 };
 
 export type UpdateDocumentInput = {
   name?: string;
   buffer: Uint8Array;
   expectedRevision?: number;
+  quotas?: QuotaLimits;
 };
 
 export type RenameDocumentInput = {
@@ -42,6 +45,9 @@ export type CreateDocumentStoreOptions = {
 };
 
 export interface DocumentStorePort {
+  /** This store checks passed quotas inside the metadata transaction. */
+  readonly enforcesQuotaOnWrite?: true;
+  cleanupPendingBlobs?(): Promise<void>;
   /** Cheap dependency probe for the readiness endpoint; does not scan blobs. */
   checkReady?(): Promise<void>;
   verifyIntegrity(): Promise<void>;

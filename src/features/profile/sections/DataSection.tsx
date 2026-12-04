@@ -12,39 +12,49 @@ import {
   listRecoverySnapshots,
   type RecoverySnapshot,
 } from '../../../lib/recoveryStore';
+import { getWorkspaceUsage } from '../../../lib/workspaceApi';
 import { useAccountActivity } from '../useAccountActivity';
+import { useAuthGate } from '../../auth/AuthGateContext';
 
 /** Export, storage, unsaved work, and account deletion. */
 export function DataSection() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const queryClient = useQueryClient();
-  const documentsQuery = useQuery({ queryKey: ['account', 'documents'], queryFn: listDocuments });
+  const { recoveryScope = 'local' } = useAuthGate();
+  const isHosted = recoveryScope?.startsWith('account:') ?? false;
+  const recoveryQueryKey = ['account', 'recovery', recoveryScope];
+  const documentsQuery = useQuery({ queryKey: ['account', 'documents'], queryFn: listDocuments, enabled: !isHosted });
+  const usageQuery = useQuery({ queryKey: ['workspace', 'usage'], queryFn: getWorkspaceUsage, enabled: isHosted });
   const recoveryQuery = useQuery({
-    queryKey: ['account', 'recovery'],
-    queryFn: listRecoverySnapshots,
+    queryKey: recoveryQueryKey,
+    queryFn: () => listRecoverySnapshots(recoveryScope),
   });
   const activity = useAccountActivity();
   const [isExporting, setIsExporting] = useState(false);
+  const [exportFailed, setExportFailed] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteFailed, setDeleteFailed] = useState(false);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
 
   const snapshots = recoveryQuery.data ?? [];
-  const totalBytes = (documentsQuery.data ?? []).reduce(
-    (sum, document) => sum + document.sizeInBytes,
-    0,
-  );
+  const totalBytes = isHosted
+    ? usageQuery.data?.bytes
+    : documentsQuery.data?.reduce((sum, document) => sum + document.sizeInBytes, 0);
   const lastExport = activity.events.find((event) => event.action === 'account.export') ?? null;
 
   const discardMutation = useMutation({
-    mutationFn: (draft: RecoverySnapshot) => clearRecoverySnapshot(draft),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['account', 'recovery'] }),
+    mutationFn: (draft: RecoverySnapshot) => clearRecoverySnapshot(draft, recoveryScope),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: recoveryQueryKey }),
   });
 
   const handleExport = async () => {
     setIsExporting(true);
+    setExportFailed(false);
     try {
       const json = await exportAccount();
       triggerBlobDownload('docxcraft-export.json', new Blob([json], { type: 'application/json' }));
+    } catch {
+      setExportFailed(true);
     } finally {
       setIsExporting(false);
     }
@@ -52,9 +62,12 @@ export function DataSection() {
 
   const handleDelete = async () => {
     setIsDeleting(true);
+    setDeleteFailed(false);
     try {
       await deleteAccount();
       hardNavigate('/');
+    } catch {
+      setDeleteFailed(true);
     } finally {
       setIsDeleting(false);
     }
@@ -67,7 +80,7 @@ export function DataSection() {
         <dl className="profile-fields">
           <div className="profile-field-row">
             <dt>{t('profile.totalStorage')}</dt>
-            <dd>{formatBytes(totalBytes)}</dd>
+            <dd>{totalBytes === undefined ? '—' : formatBytes(totalBytes)}</dd>
           </div>
         </dl>
       </section>
@@ -77,7 +90,7 @@ export function DataSection() {
         <p className="panel-copy">{t('profile.exportHint')}</p>
         <p className="panel-copy">
           {lastExport
-            ? t('profile.lastExported', { date: formatDateTime(lastExport.createdAt) })
+            ? t('profile.lastExported', { date: formatDateTime(lastExport.createdAt, language) })
             : t('profile.neverExported')}
         </p>
         <div className="profile-actions">
@@ -90,6 +103,7 @@ export function DataSection() {
             {isExporting ? t('profile.exporting') : t('profile.export')}
           </button>
         </div>
+        {exportFailed && <p className="saved-document-card__warning" role="alert">{t('profile.exportFailed')}</p>}
       </section>
 
       <section className="profile-section">
@@ -106,7 +120,7 @@ export function DataSection() {
               return (
                 <li key={`${draft.sourceKind}:${draft.documentId ?? draft.documentName}`} className="saved-document-card">
                   <strong className="saved-document-card__name">{draft.documentName}</strong>
-                  <span className="saved-document-card__meta">{formatDateTime(draft.savedAt)}</span>
+                  <span className="saved-document-card__meta">{formatDateTime(draft.savedAt, language)}</span>
                   <div className="profile-actions">
                     <Link className="action-button" to={`/app?${search.toString()}`}>
                       {t('profile.restoreInEditor')}
@@ -127,6 +141,7 @@ export function DataSection() {
         ) : (
           <p className="panel-copy">{t('profile.noUnsavedWork')}</p>
         )}
+        {discardMutation.isError && <p className="saved-document-card__warning" role="alert">{t('profile.discardFailed')}</p>}
       </section>
 
       <section className="profile-section">
@@ -148,7 +163,7 @@ export function DataSection() {
             <button
               type="button"
               className="action-button"
-              onClick={() => setIsConfirmingDelete(false)}
+              onClick={() => { setIsConfirmingDelete(false); setDeleteFailed(false); }}
               disabled={isDeleting}
             >
               {t('profile.cancel')}
@@ -165,6 +180,7 @@ export function DataSection() {
             </button>
           </div>
         )}
+        {deleteFailed && <p className="saved-document-card__warning" role="alert">{t('profile.deleteFailed')}</p>}
       </section>
     </div>
   );

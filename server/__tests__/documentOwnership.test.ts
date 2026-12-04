@@ -245,6 +245,28 @@ describe.skipIf(!hasDatabase)('document ownership', () => {
     return store.forOwner(userId).saveNewDocument({ name, buffer: Uint8Array.from(buffer) });
   }
 
+  it('requires verified email for shared listings, content, writes, and comments', async () => {
+    const owner = await seedUser('verified-owner@example.com');
+    const recipient = await seedUser('share-recipient@example.com');
+    const owned = await ownerDocument(recipient.userId, 'Own.docx', [5]);
+    const shared = await ownerDocument(owner.userId, 'Invited.docx', [7]);
+    await shareDocument(owner.cookie, shared.id, 'share-recipient@example.com', 'editor');
+    const headers = { cookie: recipient.cookie };
+    expect((await app.inject({ method: 'GET', url: `/api/documents/${shared.id}/content`, headers })).statusCode).toBe(200);
+
+    await prisma.user.update({ where: { id: recipient.userId }, data: { emailVerified: false } });
+    const listing = await app.inject({ method: 'GET', url: '/api/workspace/documents', headers });
+    expect(listing.json<Array<{ id: string }>>().map(({ id }) => id)).toEqual([owned.id]);
+    expect((await app.inject({ method: 'GET', url: `/api/documents/${shared.id}/content`, headers })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: `/api/workspace/documents/${shared.id}/comments`, headers })).statusCode).toBe(404);
+    expect((await app.inject({
+      method: 'PUT', url: `/api/documents/${shared.id}`,
+      headers: { ...headers, origin: BASE_URL, 'content-type': 'application/octet-stream', 'if-match': String(shared.revision), 'x-document-name': 'Invited.docx' },
+      payload: await makeDocx('Recipient revision'),
+    })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: `/api/documents/${owned.id}/content`, headers })).statusCode).toBe(200);
+  });
+
   it('share editors can update and duplicate but cannot delete, restore or purge', async () => {
     const owner = await seedUser('owner-share@example.com');
     const editor = await seedUser('editor-share@example.com');

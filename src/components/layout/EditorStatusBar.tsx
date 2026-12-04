@@ -20,12 +20,12 @@ export function EditorStatusBar({
   isDirty,
   onShowShortcuts,
 }: EditorStatusBarProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const formattedLastSaved = useMemo(() => {
     if (isDirty) return t('statusBar.unsavedChanges');
     if (!lastSavedAt) return t('statusBar.notSavedYet');
-    return t('statusBar.savedAt', { time: formatTime(lastSavedAt) });
-  }, [isDirty, lastSavedAt, t]);
+    return t('statusBar.savedAt', { time: formatTime(lastSavedAt, language) });
+  }, [isDirty, lastSavedAt, language, t]);
 
   return (
     <footer className="editor-status-bar">

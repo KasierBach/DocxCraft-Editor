@@ -8,7 +8,7 @@ export default defineConfig({
     port: 5136,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:4175',
+        target: `http://127.0.0.1:${process.env.DOCXCRAFT_E2E_API_PORT ?? '4175'}`,
         changeOrigin: true,
       },
     },

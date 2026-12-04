@@ -1,3 +1,4 @@
+import { API_ORIGIN } from './apiOrigin';
 import { randomUUID } from 'node:crypto';
 
 import type { APIRequestContext, Page } from '@playwright/test';
@@ -5,7 +6,7 @@ import JSZip from 'jszip';
 
 import { expect, test as base } from './browser';
 
-const API_BASE = 'http://127.0.0.1:4175';
+const API_BASE = API_ORIGIN;
 
 export async function openSavedDocument(page: Page, document: { id: string; name: string }, content: string): Promise<void> {
   await page.goto(`/app?source=saved&documentId=${document.id}`);

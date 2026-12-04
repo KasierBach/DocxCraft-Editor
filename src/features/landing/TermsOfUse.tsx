@@ -4,7 +4,7 @@ type TermsOfUseProps = {
   onBack: () => void;
 };
 
-const LAST_UPDATED = '2026-09-15';
+const LAST_UPDATED = '2026-12-03';
 
 export function TermsOfUse({ onBack }: TermsOfUseProps) {
   const { t } = useTranslation();

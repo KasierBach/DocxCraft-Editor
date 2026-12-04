@@ -1,5 +1,6 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { DocxEditorRef } from '@eigenpal/docx-editor-react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const agentState = vi.hoisted(() => ({
@@ -15,8 +16,11 @@ vi.mock('@eigenpal/docx-editor-agents/react', () => ({
   AgentSuggestionChip: ({ label, disabled, onClick }: { label: string; disabled?: boolean; onClick: () => void }) => (
     <button type="button" disabled={disabled} onClick={onClick}>{label}</button>
   ),
-  AgentChatLog: ({ messages, emptyState }: { messages: Array<{ role: string; text: string }>; emptyState: React.ReactNode }) => (
-    <div aria-label="chat-log">{messages.length ? messages.map((message) => <p key={`${message.role}-${message.text}`}>{message.text}</p>) : emptyState}</div>
+  AgentChatLog: ({ messages, emptyState, error }: { messages: Array<{ role: string; text: string }>; emptyState: React.ReactNode; error?: string | null }) => (
+    <div aria-label="chat-log">
+      {messages.length ? messages.map((message) => <p key={`${message.role}-${message.text}`}>{message.text}</p>) : emptyState}
+      {error && <p role="alert">{error}</p>}
+    </div>
   ),
   AgentComposer: ({ value, onChange, onSubmit, disabled }: { value: string; onChange: (value: string) => void; onSubmit: () => void; disabled?: boolean }) => (
     <form onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
@@ -45,7 +49,7 @@ describe('AiPanel', () => {
     const close = vi.fn();
     renderPanel(close);
 
-    expect(screen.getByText(/ask about this document/i)).toBeInTheDocument();
+    expect(screen.getByText(/ask about the current paragraph/i)).toBeInTheDocument();
     await user.type(screen.getByRole('textbox', { name: 'AI prompt' }), 'Summarize this');
     await user.click(screen.getByRole('button', { name: 'Send' }));
 
@@ -158,25 +162,241 @@ describe('AiPanel', () => {
 
   it('a selection that changed during generation is not applied as a stale suggestion', async () => {
     agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
     vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
-      agentState.context = { selection: { paraId: 'p2', selectedText: 'changed text', paragraphText: 'changed text in paragraph' } };
       onText('Fresh answer');
+      await pending;
     });
     const user = userEvent.setup();
-    renderPanel(vi.fn());
+    const onDocumentChanged = vi.fn();
+    renderPanel(vi.fn(), onDocumentChanged);
 
     await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+    agentState.context = { selection: { paraId: 'p2', selectedText: 'changed text', paragraphText: 'changed text in paragraph' } };
 
-    await waitFor(() => expect(agentState.executeToolCall).toHaveBeenCalledWith('suggest_change', {
+    await act(async () => { finish(); });
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument());
+    expect(agentState.executeToolCall).not.toHaveBeenCalled();
+    expect(onDocumentChanged).not.toHaveBeenCalled();
+    expect(screen.getByText('Fresh answer')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/selection changed while generating/i);
+  });
+
+  it.each([
+    ['paragraph identity', { paraId: 'p2', selectedText: 'old text', paragraphText: 'old text in paragraph' }],
+    ['selected text', { paraId: 'p1', selectedText: 'new text', paragraphText: 'old text in paragraph' }],
+    ['paragraph text', { paraId: 'p1', selectedText: 'old text', paragraphText: 'edited paragraph' }],
+    ['cleared selection', undefined],
+  ] as const)('does not apply a rewrite after %s changes while the stream is pending', async (_change, selection) => {
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Fresh answer');
+      await pending;
+    });
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    renderPanel(vi.fn(), onDocumentChanged);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+    agentState.context = { selection };
+
+    await act(async () => { finish(); });
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument());
+    expect(agentState.executeToolCall).not.toHaveBeenCalled();
+    expect(onDocumentChanged).not.toHaveBeenCalled();
+    expect(screen.getByText('Fresh answer')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/selection changed while generating/i);
+  });
+
+  it('captures selection values before an in-place context mutation', async () => {
+    const selection = { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' };
+    agentState.context = { selection };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Fresh answer');
+      await pending;
+    });
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    renderPanel(vi.fn(), onDocumentChanged);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    selection.selectedText = 'edited selection';
+
+    await act(async () => { finish(); });
+
+    expect(agentState.executeToolCall).not.toHaveBeenCalled();
+    expect(onDocumentChanged).not.toHaveBeenCalled();
+    expect(screen.getByText('Fresh answer')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/selection changed while generating/i);
+  });
+
+  it('applies a completed rewrite when selection values have not changed', async () => {
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Fresh answer');
+      await pending;
+    });
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    renderPanel(vi.fn(), onDocumentChanged);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    // A fresh context object with the same values must not suppress a valid rewrite.
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+
+    await act(async () => { finish(); });
+
+    expect(agentState.executeToolCall).toHaveBeenCalledExactlyOnceWith('suggest_change', {
       paraId: 'p1',
       search: 'old text',
       replaceWith: 'Fresh answer',
-    }));
-    expect(agentState.executeToolCall).not.toHaveBeenCalledWith('suggest_change', {
-      paraId: 'p2',
-      search: 'changed text',
+    });
+    expect(onDocumentChanged).toHaveBeenCalledOnce();
+  });
+
+  it.each(['Stop', 'Close assistant'])('does not apply a late successful rewrite after %s', async (button) => {
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Partial answer');
+      // Deliberately ignore abort to expose a completion already queued by the provider.
+      await pending;
+    });
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    renderPanel(vi.fn(), onDocumentChanged);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    await user.click(screen.getByRole('button', { name: button }));
+    expect(vi.mocked(streamAiChat).mock.calls[0]?.[3]?.aborted).toBe(true);
+
+    await act(async () => { finish(); });
+
+    expect(agentState.executeToolCall).not.toHaveBeenCalled();
+    expect(onDocumentChanged).not.toHaveBeenCalled();
+    expect(screen.getByText('Partial answer')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+  });
+
+  it('does not apply a late successful rewrite after the panel unmounts', async () => {
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Partial answer');
+      await pending;
+    });
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    const view = renderPanel(vi.fn(), onDocumentChanged);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    view.unmount();
+    expect(vi.mocked(streamAiChat).mock.calls[0]?.[3]?.aborted).toBe(true);
+
+    await act(async () => { finish(); });
+
+    expect(agentState.executeToolCall).not.toHaveBeenCalled();
+    expect(onDocumentChanged).not.toHaveBeenCalled();
+  });
+
+  it('does not apply a rewrite to a renamed document after generation starts', async () => {
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Fresh answer');
+      await pending;
+    });
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    const props = { editorRef: { current: null }, documentName: 'Report.docx', onDocumentChanged, close: vi.fn() };
+    const view = render(<AiPanel {...props} />);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    view.rerender(<AiPanel {...props} documentName="Renamed.docx" />);
+    expect(vi.mocked(streamAiChat).mock.calls[0]?.[3]?.aborted).toBe(true);
+
+    await act(async () => { finish(); });
+
+    expect(agentState.executeToolCall).not.toHaveBeenCalled();
+    expect(onDocumentChanged).not.toHaveBeenCalled();
+    expect(screen.getByText('Fresh answer')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+  });
+
+  it('does not apply a rewrite to a different editor with the same document name', async () => {
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Fresh answer');
+      await pending;
+    });
+    type EditorView = NonNullable<ReturnType<NonNullable<ReturnType<DocxEditorRef['getEditorRef']>>['getView']>>;
+    const firstView = {} as EditorView;
+    const nextView = {} as EditorView;
+    const getView = vi.fn(() => firstView);
+    const editorRef = { current: { getEditorRef: () => ({ getView }) } as unknown as DocxEditorRef };
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    render(<AiPanel editorRef={editorRef} documentName="Report.docx" onDocumentChanged={onDocumentChanged} close={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    getView.mockReturnValue(nextView);
+
+    await act(async () => { finish(); });
+
+    expect(agentState.executeToolCall).not.toHaveBeenCalled();
+    expect(onDocumentChanged).not.toHaveBeenCalled();
+    expect(screen.getByText('Fresh answer')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/selection changed while generating/i);
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+  });
+
+  it('keeps a rewrite valid when imperative handles change around the same editor view', async () => {
+    agentState.context = { selection: { paraId: 'p1', selectedText: 'old text', paragraphText: 'old text in paragraph' } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(streamAiChat).mockImplementationOnce(async (_messages, _context, onText) => {
+      onText('Fresh answer');
+      await pending;
+    });
+    type EditorView = NonNullable<ReturnType<NonNullable<ReturnType<DocxEditorRef['getEditorRef']>>['getView']>>;
+    const view = {} as EditorView;
+    const editorRef = { current: { getEditorRef: () => ({ getView: () => view }) } as unknown as DocxEditorRef };
+    const user = userEvent.setup();
+    const onDocumentChanged = vi.fn();
+    render(<AiPanel editorRef={editorRef} documentName="Report.docx" onDocumentChanged={onDocumentChanged} close={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: 'Rewrite selection' }));
+    editorRef.current = { getEditorRef: () => ({ getView: () => view }) } as unknown as DocxEditorRef;
+
+    await act(async () => { finish(); });
+
+    expect(agentState.executeToolCall).toHaveBeenCalledExactlyOnceWith('suggest_change', {
+      paraId: 'p1',
+      search: 'old text',
       replaceWith: 'Fresh answer',
     });
+    expect(onDocumentChanged).toHaveBeenCalledOnce();
   });
 
   it('selection-requiring presets are disabled without a selection', () => {
@@ -186,8 +406,26 @@ describe('AiPanel', () => {
     expect(screen.getByRole('button', { name: 'Shorten selection' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Translate selection' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Fix grammar' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Summarize document' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Explain selection' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Summarize paragraph' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Explain selection' })).toBeDisabled();
+  });
+
+  it('sends recent messages after a long conversation without exceeding the API limit', async () => {
+    vi.mocked(streamAiChat).mockImplementation(async (messages, _context, onText) => {
+      onText(`Answer to ${messages.at(-1)?.content}`);
+    });
+    renderPanel(vi.fn());
+    const input = screen.getByRole('textbox', { name: 'AI prompt' });
+    const send = screen.getByRole('button', { name: 'Send' });
+    for (let turn = 1; turn <= 14; turn += 1) {
+      fireEvent.change(input, { target: { value: `Question ${turn}` } });
+      fireEvent.click(send);
+      await screen.findByText(`Answer to Question ${turn}`);
+    }
+    const lastRequest = vi.mocked(streamAiChat).mock.calls.at(-1)?.[0] ?? [];
+    expect(lastRequest).toHaveLength(23);
+    expect(lastRequest[0]).toEqual({ role: 'user', content: 'Question 3' });
+    expect(lastRequest.at(-1)).toEqual({ role: 'user', content: 'Question 14' });
   });
 
   it('an empty prompt is not sent', async () => {
@@ -208,7 +446,7 @@ describe('AiPanel', () => {
     await user.type(screen.getByRole('textbox', { name: 'AI prompt' }), 'Try again');
     await user.click(screen.getByRole('button', { name: 'Send' }));
 
-    expect(await screen.findByText('AI unavailable')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('AI unavailable');
   });
 });
 

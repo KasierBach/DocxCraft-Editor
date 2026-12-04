@@ -1,6 +1,6 @@
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { checkBundle } from '../check-bundle';
+import { checkBundle, checkEditorBundle } from '../check-bundle';
 
 describe('initial JavaScript budget', () => {
   const manifest = {
@@ -32,5 +32,14 @@ describe('initial JavaScript budget', () => {
     expect(() => checkBundle({}, (file) => assets[file])).toThrow('index.html');
     expect(() => checkBundle({ 'index.html': { file: 'entry.js', imports: ['missing'] } },
       (file) => assets[file])).toThrow('missing');
+  });
+
+  it('checks the additional static editor download without counting shared entry files twice', () => {
+    const editorManifest = { ...manifest, 'src/App.tsx': { file: 'editor.js', imports: ['shared'] } };
+    const editor = Buffer.from('lazy editor');
+    const readAsset = (file: string) => file === 'editor.js' ? editor : assets[file];
+    const result = checkEditorBundle(editorManifest, readAsset);
+    expect(result).toEqual({ bytes: gzipSync(editor).length, files: ['editor.js'] });
+    expect(() => checkEditorBundle(editorManifest, readAsset, 1)).toThrow('Additional editor JavaScript');
   });
 });

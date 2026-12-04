@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { AgentChatLog, AgentComposer, AgentSuggestionChip, useDocxAgentTools, type AgentMessage, type AgentToolCall } from '@eigenpal/docx-editor-agents/react';
 import type { DocxEditorRef } from '@eigenpal/docx-editor-react';
 
+import { AI_CHAT_MESSAGE_LIMIT, AI_CONTEXT_TEXT_LIMIT, AI_DOCUMENT_NAME_LIMIT } from '../../../shared/aiLimits';
+import { useTranslation } from '../../i18n';
 import { streamAiChat, type AiMessage } from '../../lib/workspaceApi';
 
 type AiPanelProps = {
@@ -12,15 +14,16 @@ type AiPanelProps = {
 };
 
 const SUGGESTIONS = [
-  { label: 'Rewrite selection', prompt: 'Rewrite the selected text for clarity while preserving its meaning.', requiresSelection: true, apply: true },
-  { label: 'Shorten selection', prompt: 'Shorten the selected text by about half without losing key facts.', requiresSelection: true, apply: true },
-  { label: 'Translate selection', prompt: 'Translate the selected text to Vietnamese and keep names and numbers unchanged.', requiresSelection: true, apply: true },
-  { label: 'Fix grammar', prompt: 'Fix grammar and spelling in the selected text without changing its meaning.', requiresSelection: true, apply: true },
-  { label: 'Summarize document', prompt: 'Summarize this document in five concise bullet points.', requiresSelection: false, apply: false },
-  { label: 'Explain selection', prompt: 'Explain the selected text in plain language and call out any assumptions.', requiresSelection: false, apply: false },
+  { key: 'rewrite', needs: 'selection', apply: true },
+  { key: 'shorten', needs: 'selection', apply: true },
+  { key: 'translate', needs: 'selection', apply: true },
+  { key: 'grammar', needs: 'selection', apply: true },
+  { key: 'summarize', needs: 'paragraph', apply: false },
+  { key: 'explain', needs: 'selection', apply: false },
 ] as const;
 
 export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: AiPanelProps) {
+  const { t } = useTranslation();
   const { tools = [], getContext, executeToolCall } = useDocxAgentTools({ editorRef, author: 'DocxCraft AI' });
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [input, setInput] = useState('');
@@ -28,7 +31,7 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
   const [error, setError] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  useEffect(() => () => abortControllerRef.current?.abort(), []);
+  useEffect(() => () => abortControllerRef.current?.abort(), [documentName]);
 
   const appendMessage = useCallback((message: AgentMessage) => {
     setMessages((current) => [...current, message]);
@@ -38,9 +41,19 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
     async (prompt: string, applyToSelection = false) => {
       const trimmed = prompt.trim();
       if (!trimmed || isLoading) return;
+      if (trimmed.length > AI_CONTEXT_TEXT_LIMIT) {
+        setError(t('assistant.promptTooLong'));
+        return;
+      }
       const context = getContext();
-      const selection = context.selection;
-      const history: AiMessage[] = messages.map(({ role, text }) => ({ role, content: text }));
+      const selection = context.selection ? { ...context.selection } : undefined;
+      // Imperative handles can change on normal renders; the mounted view is stable.
+      const editorView = editorRef.current?.getEditorRef()?.getView() ?? null;
+      const history: AiMessage[] = messages
+        .filter(({ status, text }) => status === 'done' && text.trim())
+        .slice(-(AI_CHAT_MESSAGE_LIMIT - 1))
+        .map(({ role, text }) => ({ role, content: text.slice(0, AI_CONTEXT_TEXT_LIMIT) }));
+      if (history[0]?.role === 'assistant') history.shift();
       history.push({ role: 'user', content: trimmed });
       appendMessage({ id: `user-${Date.now()}`, role: 'user', text: trimmed, status: 'done' });
       const assistantId = `assistant-${Date.now()}`;
@@ -55,19 +68,35 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
         await streamAiChat(
           history,
           {
-            selection: selection?.selectedText,
-            paragraph: selection?.paragraphText,
-            documentName,
+            selection: selection?.selectedText?.slice(0, AI_CONTEXT_TEXT_LIMIT),
+            paragraph: selection?.paragraphText?.slice(0, AI_CONTEXT_TEXT_LIMIT),
+            documentName: documentName.slice(0, AI_DOCUMENT_NAME_LIMIT),
           },
           (text) => {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted || abortControllerRef.current !== controller) return;
             answer += text;
             setMessages((current) => current.map((message) => (message.id === assistantId ? { ...message, text: answer } : message)));
           },
           controller.signal,
         );
+        if (abortControllerRef.current !== controller) return;
+        if (controller.signal.aborted) {
+          setMessages((current) => current.map((message) => message.id === assistantId ? { ...message, text: answer || t('assistant.stopped'), status: 'done' } : message));
+          return;
+        }
         setMessages((current) => current.map((message) => (message.id === assistantId ? { ...message, text: answer, status: 'done' } : message)));
         if (applyToSelection && selection?.paraId && selection.selectedText && answer.trim()) {
+          const currentSelection = getContext().selection;
+          const currentView = editorRef.current?.getEditorRef()?.getView() ?? null;
+          if (
+            currentView !== editorView ||
+            currentSelection?.paraId !== selection.paraId ||
+            currentSelection.selectedText !== selection.selectedText ||
+            currentSelection.paragraphText !== selection.paragraphText
+          ) {
+            setError(t('assistant.selectionChanged'));
+            return;
+          }
           const toolCall: AgentToolCall = {
             id: `suggest-${Date.now()}`,
             name: 'suggest_change',
@@ -78,24 +107,27 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
           const result = executeToolCall('suggest_change', toolCall.input as Record<string, unknown>);
           setMessages((current) => current.map((message) => message.id === assistantId ? {
             ...message,
-            toolCalls: message.toolCalls?.map((call) => call.id === toolCall.id ? { ...call, status: result.success ? 'done' : 'error', result: result.success ? String(result.data ?? 'Change proposed.') : undefined, error: result.success ? undefined : String(result.error ?? 'Change failed.') } : call),
+            toolCalls: message.toolCalls?.map((call) => call.id === toolCall.id ? { ...call, status: result.success ? 'done' : 'error', result: result.success ? String(result.data ?? t('assistant.proposed')) : undefined, error: result.success ? undefined : String(result.error ?? t('assistant.changeFailed')) } : call),
           } : message));
           if (result.success) onDocumentChanged();
         }
       } catch (caught) {
+        if (abortControllerRef.current !== controller) return;
         if (controller.signal.aborted) {
-          setMessages((current) => current.map((entry) => (entry.id === assistantId ? { ...entry, status: 'done', text: answer || 'Generation stopped.' } : entry)));
+          setMessages((current) => current.map((entry) => (entry.id === assistantId ? { ...entry, status: 'done', text: answer || t('assistant.stopped') } : entry)));
           return;
         }
-        const message = caught instanceof Error ? caught.message : 'AI request failed.';
+        const message = caught instanceof Error ? caught.message : t('assistant.requestFailed');
         setError(message);
-        setMessages((current) => current.map((entry) => (entry.id === assistantId ? { ...entry, status: 'done', text: message } : entry)));
+        setMessages((current) => current.filter((entry) => entry.id !== assistantId));
       } finally {
-        if (abortControllerRef.current === controller) abortControllerRef.current = null;
-        setIsLoading(false);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+          setIsLoading(false);
+        }
       }
     },
-    [appendMessage, documentName, executeToolCall, getContext, isLoading, messages, onDocumentChanged],
+    [appendMessage, documentName, editorRef, executeToolCall, getContext, isLoading, messages, onDocumentChanged, t],
   );
 
   const stop = useCallback(() => {
@@ -104,29 +136,31 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
 
   const context = getContext();
   const selectionAvailable = Boolean(context.selection?.selectedText);
+  const paragraphAvailable = Boolean(context.selection?.paragraphText);
   const toolNames = tools.map((tool) => tool.function.name);
-  const emptyState = useMemo(
-    () => <p className="ai-panel__empty">Ask about this document or select text for a tracked rewrite.</p>,
-    [],
-  );
 
   return (
-    <section className="ai-panel" aria-label="AI assistant">
+    <section className="ai-panel" aria-label={t('header.aiAssistant')}>
       <div className="ai-panel__toolbar">
-        <span className="ai-panel__title">Assistant</span>
-        {isLoading && <button type="button" className="action-button" onClick={stop}>Stop</button>}
-        <button type="button" className="action-button action-button--icon" onClick={() => { stop(); close(); }} aria-label="Close assistant">×</button>
+        <span className="ai-panel__title">{t('assistant.title')}</span>
+        {isLoading && <button type="button" className="action-button" onClick={stop}>{t('assistant.stop')}</button>}
+        <button type="button" className="action-button action-button--icon" onClick={() => { stop(); close(); }} aria-label={t('assistant.close')}>×</button>
       </div>
       <div className="ai-panel__context" aria-live="polite">
-        {selectionAvailable ? 'Selection ready for tracked edits.' : 'Using the whole document context.'}
+        {selectionAvailable ? t('assistant.selectionReady') : paragraphAvailable ? t('assistant.paragraphReady') : t('assistant.noText')}
       </div>
       <div className="ai-panel__suggestions">
-        {SUGGESTIONS.map(({ label, prompt, requiresSelection, apply }) => (
-          <AgentSuggestionChip key={label} label={label} disabled={(requiresSelection && !selectionAvailable) || isLoading} onClick={() => void send(prompt, apply)} />
+        {SUGGESTIONS.map(({ key, needs, apply }) => (
+          <AgentSuggestionChip
+            key={key}
+            label={t(`assistant.${key}.label`)}
+            disabled={isLoading || !(needs === 'selection' ? selectionAvailable : paragraphAvailable)}
+            onClick={() => void send(t(`assistant.${key}.prompt`), apply)}
+          />
         ))}
       </div>
       <details className="ai-panel__tools">
-        <summary>Document tools ({toolNames.length})</summary>
+        <summary>{t('assistant.tools', { count: toolNames.length })}</summary>
         <div className="ai-panel__tool-list">
           {toolNames.map((name) => <span key={name}>{name.replaceAll('_', ' ')}</span>)}
         </div>
@@ -135,7 +169,7 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
         messages={messages}
         loading={isLoading}
         error={error}
-        emptyState={emptyState}
+        emptyState={<p className="ai-panel__empty">{t('assistant.empty')}</p>}
         className="ai-panel__log"
       />
       <AgentComposer
@@ -143,9 +177,9 @@ export function AiPanel({ editorRef, documentName, onDocumentChanged, close }: A
         onChange={setInput}
         onSubmit={() => void send(input)}
         disabled={isLoading}
-        placeholder="Ask about this document…"
-        sendLabel="Send"
-        footnote="AI is off until an operator configures a server-side key."
+        placeholder={t('assistant.placeholder')}
+        sendLabel={t('assistant.send')}
+        footnote={t('assistant.disclosure')}
       />
     </section>
   );

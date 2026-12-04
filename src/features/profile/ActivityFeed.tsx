@@ -5,7 +5,7 @@ import { useAccountActivity } from './useAccountActivity';
 
 /** The caller's activity, day-grouped, newest first. */
 export function ActivityFeed() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const activity = useAccountActivity();
 
   return (
@@ -31,7 +31,7 @@ export function ActivityFeed() {
               {group.events.map((event) => (
                 <li key={event.id} className="profile-list__row">
                   <span className="profile-list__name">{activityLabel(event, t)}</span>
-                  <span className="profile-list__meta">{formatDateTime(event.createdAt)}</span>
+                  <span className="profile-list__meta">{formatDateTime(event.createdAt, language)}</span>
                 </li>
               ))}
             </ul>

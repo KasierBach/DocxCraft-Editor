@@ -27,6 +27,29 @@
   width: 100%;
 }
 
+.editor-host[data-fit-width] .docx-editor__scroll-container {
+  overflow-x: hidden;
+}
+
+/* Auto-fit recenters immediately, so the paper should resize immediately too. */
+.editor-host[data-fit-width] .paged-editor > :has(> .paged-editor__pages) {
+  transition: none !important;
+}
+
+.docx-editor-frame button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+.docx-editor-frame .docx-color-picker-arrow {
+  min-width: 24px;
+}
+
+/* The SDK's page indicator uses white text over the page or canvas. */
+.docx-editor-frame [role='status'][style*='--doc-overlay'] {
+  --doc-overlay: rgba(0, 0, 0, 0.74);
+}
+
 .status-bar {
   padding: 6px 16px;
   background: var(--nb-black);

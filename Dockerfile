@@ -12,7 +12,13 @@ RUN apt-get update \
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 
-COPY . .
+COPY index.html vite.config.ts tsconfig.json prisma.config.ts ./
+COPY prisma ./prisma
+COPY public ./public
+COPY scripts ./scripts
+COPY server ./server
+COPY shared ./shared
+COPY src ./src
 RUN npm run patch:editor
 RUN npm run db:generate
 RUN npm run build
@@ -37,12 +43,12 @@ COPY server ./server
 COPY --from=build /app/server/generated ./server/generated
 COPY shared ./shared
 
-RUN mkdir -p /app/data/documents && chown -R node:node /app
+RUN install -d -o node -g node /app/data /app/data/documents /app/data/blobs
 USER node
 
 EXPOSE 4175
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:4175/api/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:4175/api/ready').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 CMD ["npm", "run", "server"]

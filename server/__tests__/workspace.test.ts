@@ -34,7 +34,7 @@ describe.skipIf(!databaseUrl)('WorkspaceService (integration)', () => {
 
   async function fixture() {
     const owner = await prisma.user.create({ data: { email: 'owner@example.com', name: 'Owner' } });
-    const reviewer = await prisma.user.create({ data: { email: 'reviewer@example.com', name: 'Reviewer' } });
+    const reviewer = await prisma.user.create({ data: { email: 'reviewer@example.com', emailVerified: true, name: 'Reviewer' } });
     const now = new Date();
     const document = await prisma.document.create({
       data: {
@@ -46,6 +46,7 @@ describe.skipIf(!databaseUrl)('WorkspaceService (integration)', () => {
         createdAt: now,
         updatedAt: now,
         searchText: 'quarterly report',
+        versions: { create: { name: 'Report.docx', storageKey: 'report-v1', sizeInBytes: 10, createdAt: now } },
       },
     });
     return { owner, reviewer, document };
@@ -81,7 +82,7 @@ describe.skipIf(!databaseUrl)('WorkspaceService (integration)', () => {
     expect(await workspace.resolveApiToken(createdToken.token)).toBeNull();
 
     await workspace.updateAiPreference(owner.id, { model: 'test-model', enabled: true });
-    expect((await workspace.getAiPreference(owner.id)).model).toBe('test-model');
+    await expect(workspace.getAiPreference(owner.id)).resolves.toMatchObject({ model: 'test-model' });
     await expect(workspace.consumeAiQuota(owner.id, 1)).resolves.toMatchObject({ requests: 1 });
     await expect(workspace.consumeAiQuota(owner.id, 1)).rejects.toMatchObject({ statusCode: 429 });
     expect((await workspace.aiUsage(owner.id)).requests).toBe(1);

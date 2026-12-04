@@ -63,6 +63,7 @@
 .status-button {
   background: none;
   border: none;
+  color: inherit;
   display: flex;
   align-items: center;
   gap: 6px;

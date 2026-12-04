@@ -11,22 +11,22 @@ export function formatBytes(sizeInBytes: number) {
   return `${(sizeInKb / 1024).toFixed(1)} MB`;
 }
 
-export function formatDateTime(isoDate: string) {
+export function formatDateTime(isoDate: string, language?: string) {
   const date = new Date(isoDate);
   if (Number.isNaN(date.getTime())) {
-    return 'Unknown date';
+    return language === 'vi' ? 'Không rõ ngày' : 'Unknown date';
   }
 
-  return date.toLocaleString();
+  return date.toLocaleString(language);
 }
 
-export function formatTime(isoDate: string) {
+export function formatTime(isoDate: string, language?: string) {
   const date = new Date(isoDate);
   if (Number.isNaN(date.getTime())) {
-    return 'Unknown time';
+    return language === 'vi' ? 'Không rõ giờ' : 'Unknown time';
   }
 
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return date.toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit' });
 }
 
 const RELATIVE_UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [

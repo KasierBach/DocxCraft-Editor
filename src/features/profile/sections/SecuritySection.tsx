@@ -15,7 +15,7 @@ const SESSIONS_KEY = ['account', 'sessions'];
 
 /** Signed-in devices with revoke controls, then the caller's recent activity. */
 export function SecuritySection() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const queryClient = useQueryClient();
   const sessionsQuery = useQuery({ queryKey: SESSIONS_KEY, queryFn: listSessions });
   const tokensQuery = useQuery({ queryKey: ['account', 'tokens'], queryFn: listApiTokens });
@@ -85,8 +85,8 @@ export function SecuritySection() {
                     {session.ip ?? t('profile.unknownIp')}
                   </span>
                   <span className="profile-list__meta">
-                    {t('profile.deviceStarted')}: {formatDateTime(session.createdAt)} ·{' '}
-                    {t('profile.deviceExpires')}: {formatDateTime(session.expiresAt)}
+                    {t('profile.deviceStarted')}: {formatDateTime(session.createdAt, language)} ·{' '}
+                    {t('profile.deviceExpires')}: {formatDateTime(session.expiresAt, language)}
                   </span>
                 </div>
                 <button
@@ -124,7 +124,7 @@ export function SecuritySection() {
         <ul className="profile-list">
           {(tokensQuery.data ?? []).map((token) => (
             <li key={token.id} className="profile-list__row">
-              <div className="profile-list__main"><span className="profile-list__name">{token.name}</span><span className="profile-list__meta">Created {formatDateTime(token.createdAt)}</span></div>
+              <div className="profile-list__main"><span className="profile-list__name">{token.name}</span><span className="profile-list__meta">{t('profile.tokenCreated', { date: formatDateTime(token.createdAt, language) })}</span></div>
               <button type="button" className="action-button" onClick={() => revokeTokenMutation.mutate(token.id)}>Revoke</button>
             </li>
           ))}

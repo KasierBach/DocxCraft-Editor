@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto';
 
 import type { Prisma, PrismaClient } from './generated/prisma/client.ts';
 import {
-  documentPrefix,
   documentVersionKey,
   type BlobStoragePort,
 } from './blobStorage.ts';
 import { DocumentConflictError, DocumentNotFoundError } from './documentStore.ts';
 import { createDuplicateName, ensureDocxName } from './documentNaming.ts';
 import { extractDocxText } from './docxText.ts';
+import { assertOwnerQuota, readOwnerUsage } from './quotas.ts';
 import type {
   DocumentStorePort,
   ReadDocumentOptions,
@@ -87,6 +87,10 @@ export class PostgresDocumentStore implements DocumentStorePort {
   private readonly accessEmail: string | null;
 
   private readonly accessRole: 'editor' | null;
+
+  get enforcesQuotaOnWrite(): true | undefined {
+    return this.ownerId ? true : undefined;
+  }
 
   constructor({
     prisma,
@@ -178,7 +182,7 @@ export class PostgresDocumentStore implements DocumentStorePort {
     return rows.map(toVersionSummary);
   }
 
-  async saveNewDocument({ name, buffer }: SaveDocumentInput) {
+  async saveNewDocument({ name, buffer, quotas }: SaveDocumentInput) {
     const documentId = randomUUID();
     const versionId = randomUUID();
     const documentName = ensureDocxName(name);
@@ -186,9 +190,13 @@ export class PostgresDocumentStore implements DocumentStorePort {
     const timestamp = new Date();
     const searchText = await extractDocxText(buffer).catch(() => '');
 
-    await this.blobs.put(storageKey, buffer);
+    let staged = false;
     try {
       return await this.prisma.$transaction(async (tx) => {
+        if (this.ownerId) {
+          await this.lockQuotaOwner(tx, this.ownerId);
+          if (quotas) assertOwnerQuota(await readOwnerUsage(tx, this.ownerId), quotas, BigInt(buffer.byteLength), true);
+        }
         await tx.document.create({
           data: {
             id: documentId,
@@ -216,30 +224,36 @@ export class PostgresDocumentStore implements DocumentStorePort {
           where: { id: documentId },
           data: { latestVersionId: versionId },
         });
+        staged = true;
+        await this.blobs.put(storageKey, buffer);
         return toDocumentSummary(created);
       });
     } catch (error) {
-      await this.blobs.delete(storageKey);
+      if (staged) await this.removeUncommittedBlob(versionId, storageKey);
       throw error;
     }
   }
 
-  async updateDocument(id: string, { name, buffer, expectedRevision }: UpdateDocumentInput) {
+  async updateDocument(id: string, { name, buffer, expectedRevision, quotas }: UpdateDocumentInput) {
     const versionId = randomUUID();
     const storageKey = documentVersionKey(id, versionId);
-    const timestamp = new Date();
     const searchText = await extractDocxText(buffer).catch(() => '');
 
-    await this.blobs.put(storageKey, buffer);
-    let saved: { summary: SavedDocumentSummary; removedKeys: string[] };
+    let staged = false;
+    let saved: { summary: SavedDocumentSummary; pruned: boolean };
     try {
       saved = await this.prisma.$transaction(async (tx) => {
+        const target = await this.requireDocument(tx, id);
+        if (target.ownerId) await this.lockQuotaOwner(tx, target.ownerId);
         const current = await this.requireDocument(tx, id);
+        if (current.ownerId !== target.ownerId) throw new DocumentConflictError();
         if (expectedRevision !== undefined && current.revision !== expectedRevision) {
           throw new DocumentConflictError();
         }
 
+        const usage = quotas && current.ownerId ? await readOwnerUsage(tx, current.ownerId) : null;
         const documentName = ensureDocxName(name ?? current.name);
+        const timestamp = new Date();
         await tx.documentVersion.create({
           data: {
             id: versionId,
@@ -253,7 +267,7 @@ export class PostgresDocumentStore implements DocumentStorePort {
 
         // Optimistic guard: only the writer holding `current.revision` wins.
         const updated = await tx.document.updateMany({
-          where: { id, revision: current.revision },
+          where: { id, ownerId: current.ownerId, deletedAt: null, revision: current.revision, ...this.ownerFilter },
           data: {
             latestVersionId: versionId,
             name: documentName,
@@ -268,17 +282,22 @@ export class PostgresDocumentStore implements DocumentStorePort {
           throw new DocumentConflictError();
         }
 
-        const removedKeys = await this.pruneVersions(tx, id);
+        const removed = await this.pruneVersions(tx, id, versionId);
+        if (usage && quotas) {
+          const removedBytes = removed.reduce((total, version) => total + version.sizeInBytes, 0n);
+          assertOwnerQuota(usage, quotas, BigInt(buffer.byteLength) - removedBytes, false);
+        }
         const row = await this.requireDocument(tx, id);
-        return { summary: toDocumentSummary(row), removedKeys };
+        staged = true;
+        await this.blobs.put(storageKey, buffer);
+        return { summary: toDocumentSummary(row), pruned: removed.length > 0 };
       });
     } catch (error) {
-      await this.blobs.delete(storageKey);
+      if (staged) await this.removeUncommittedBlob(versionId, storageKey);
       throw error;
     }
 
-    // A pruning failure must not roll back bytes referenced by a committed row.
-    await this.deleteBlobs(saved.removedKeys);
+    if (saved.pruned) await this.cleanupPendingBlobs();
     return saved.summary;
   }
 
@@ -293,40 +312,31 @@ export class PostgresDocumentStore implements DocumentStorePort {
   }
 
   async deleteDocument(id: string) {
-    await this.requireDocument(this.prisma, id);
-    await this.prisma.document.update({ where: { id }, data: { deletedAt: new Date() } });
+    const deleted = await this.prisma.document.updateMany({
+      where: { id, deletedAt: null, ...this.ownerFilter }, data: { deletedAt: new Date() },
+    });
+    if (!deleted.count) throw new DocumentNotFoundError(`Document ${id} was not found.`);
   }
 
   async restoreDocument(id: string) {
-    await this.requireDeletedDocument(id);
-    const restored = await this.prisma.document.update({
-      where: { id },
+    const [restored] = await this.prisma.document.updateManyAndReturn({
+      where: { id, deletedAt: { not: null }, ...this.ownerFilter },
       data: { deletedAt: null },
     });
+    if (!restored) throw new DocumentNotFoundError(`Document ${id} was not found.`);
     return toDocumentSummary(restored);
   }
 
   async purgeDocument(id: string) {
-    await this.requireDeletedDocument(id);
-    await this.prisma.document.delete({ where: { id } });
-    await this.blobs.deletePrefix(documentPrefix(id));
+    const deleted = await this.prisma.document.deleteMany({ where: { id, deletedAt: { not: null }, ...this.ownerFilter } });
+    if (!deleted.count) throw new DocumentNotFoundError(`Document ${id} was not found.`);
+    await this.cleanupPendingBlobs();
   }
 
   async purgeExpiredDocuments(deletedBefore: Date) {
-    const expired = await this.prisma.document.findMany({
-      where: { deletedAt: { not: null, lt: deletedBefore }, ...this.ownerFilter },
-      select: { id: true },
-    });
-    if (expired.length === 0) return 0;
-
-    const expiredIds = expired.map((document) => document.id);
-    await this.prisma.document.deleteMany({
-      where: { id: { in: expiredIds }, ...this.ownerFilter },
-    });
-    for (const expiredId of expiredIds) {
-      await this.blobs.deletePrefix(documentPrefix(expiredId));
-    }
-    return expiredIds.length;
+    const deleted = await this.prisma.document.deleteMany({ where: { deletedAt: { lt: deletedBefore }, ...this.ownerFilter } });
+    if (deleted.count) await this.cleanupPendingBlobs();
+    return deleted.count;
   }
 
   async duplicateDocument(id: string) {
@@ -379,10 +389,13 @@ export class PostgresDocumentStore implements DocumentStorePort {
   }
 
   async checkReady() {
-    await this.prisma.document.findFirst({
-      where: this.ownerFilter,
-      select: { id: true },
-    });
+    await Promise.all([
+      this.prisma.document.findFirst({
+        where: this.ownerFilter,
+        select: { id: true },
+      }),
+      this.blobs.checkReady?.(),
+    ]);
   }
 
   async verifyIntegrity() {
@@ -413,49 +426,73 @@ export class PostgresDocumentStore implements DocumentStorePort {
     }
   }
 
-  /** Deletes versions beyond the retention limit and returns their blob keys. */
-  private async pruneVersions(tx: Prisma.TransactionClient, documentId: string) {
+  /** Keeps the new latest version even if its timestamp ties another version. */
+  private async pruneVersions(tx: Prisma.TransactionClient, documentId: string, latestVersionId: string) {
     const versions = await tx.documentVersion.findMany({
-      where: { documentId },
-      orderBy: { createdAt: 'desc' },
-      select: { id: true, storageKey: true },
+      where: { documentId, id: { not: latestVersionId } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true, storageKey: true, sizeInBytes: true },
     });
-    const removed = versions.slice(this.maxVersionsPerDocument);
+    const removed = versions.slice(Math.max(this.maxVersionsPerDocument - 1, 0));
 
     if (removed.length > 0) {
+      await tx.blobCleanup.createMany({ data: removed.map(({ storageKey: key }) => ({ key })), skipDuplicates: true });
       await tx.documentVersion.deleteMany({ where: { id: { in: removed.map((row) => row.id) } } });
     }
     await tx.document.update({
       where: { id: documentId },
-      data: { versionCount: versions.length - removed.length },
+      data: { versionCount: versions.length - removed.length + 1 },
     });
 
-    return removed.map((row) => row.storageKey);
+    return removed;
   }
 
-  private async deleteBlobs(keys: string[]) {
-    for (const key of keys) {
-      try {
-        await this.blobs.delete(key);
-      } catch (error) {
-        console.warn('Could not remove an obsolete document blob.', error);
+  async cleanupPendingBlobs() {
+    try {
+      const pending = await this.prisma.$queryRaw<Array<{ key: string; prefix: boolean; attempts: number }>>`
+        SELECT "key", prefix, attempts FROM blob_cleanup
+        WHERE next_attempt_at <= CURRENT_TIMESTAMP ORDER BY next_attempt_at, "key" LIMIT 32
+      `;
+      for (const job of pending) {
+        try {
+          if (job.prefix) await this.blobs.deletePrefix(job.key);
+          else await this.blobs.delete(job.key);
+        } catch (error) {
+          console.warn('Could not remove an obsolete document blob.', error);
+          const delay = Math.min(30_000 * 2 ** job.attempts, 3_600_000);
+          await this.prisma.$executeRaw`
+            UPDATE blob_cleanup SET attempts = attempts + 1,
+                next_attempt_at = CURRENT_TIMESTAMP + (${delay}::integer * INTERVAL '1 millisecond')
+            WHERE "key" = ${job.key} AND attempts = ${job.attempts}
+          `;
+          continue;
+        }
+        await this.prisma.blobCleanup.deleteMany({ where: { key: job.key } });
       }
+    } catch (error) {
+      console.warn('Could not process pending document blob cleanup.', error);
     }
+  }
+
+  private async removeUncommittedBlob(versionId: string, key: string) {
+    try {
+      // An interrupted commit can succeed even if its caller saw an error.
+      if (await this.prisma.documentVersion.findUnique({ where: { id: versionId }, select: { id: true } })) return;
+      await this.prisma.blobCleanup.createMany({ data: [{ key }], skipDuplicates: true });
+      await this.cleanupPendingBlobs();
+    } catch (error) {
+      console.warn('Could not queue cleanup after a failed document write.', error);
+    }
+  }
+
+  private async lockQuotaOwner(tx: Prisma.TransactionClient, ownerId: string) {
+    const owners = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM users WHERE id = ${ownerId}::uuid FOR NO KEY UPDATE`;
+    if (owners.length === 0) throw new DocumentNotFoundError('The document owner no longer exists.');
   }
 
   private async requireDocument(db: Database, id: string) {
     const document = await db.document.findFirst({
       where: { id, deletedAt: null, ...this.ownerFilter },
-    });
-    if (!document) {
-      throw new DocumentNotFoundError(`Document ${id} was not found.`);
-    }
-    return document;
-  }
-
-  private async requireDeletedDocument(id: string) {
-    const document = await this.prisma.document.findFirst({
-      where: { id, deletedAt: { not: null }, ...this.ownerFilter },
     });
     if (!document) {
       throw new DocumentNotFoundError(`Document ${id} was not found.`);

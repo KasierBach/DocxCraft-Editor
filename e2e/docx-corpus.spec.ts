@@ -1,3 +1,4 @@
+import { API_ORIGIN } from './fixtures/apiOrigin';
 import { readFile } from 'node:fs/promises';
 import JSZip from 'jszip';
 import { createCorpusDocx, DOCX_CORPUS } from './fixtures/docx-corpus';
@@ -5,13 +6,28 @@ import { expect, test } from './fixtures/documents';
 
 const MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
+async function expectSupplementaryParts(zip: JSZip, document: string) {
+  const parts = [
+    [/^word\/header\d+\.xml$/, 'Quarterly report header'],
+    [/^word\/footer\d+\.xml$/, 'Quarterly report footer'],
+    [/^word\/footnotes\.xml$/, 'Reviewed source footnote'],
+  ] as const;
+  expect(document).toMatch(/<w:pgSz\b[^>]*w:orient="landscape"/);
+  expect(document).toContain('w:footnoteReference');
+  for (const [path, text] of parts) {
+    const candidates = await Promise.all(zip.file(path).map((part) => part.async('string')));
+    expect(candidates.some((part) => part.includes(text)), text).toBe(true);
+  }
+}
+
 for (const fixture of DOCX_CORPUS) {
   test(`F02/F11: ${fixture.name} survives actual SDK save, export and reimport`, async ({ page, request, documents }) => {
     const name = documents.name(fixture.name);
     await page.goto('/app');
-    await page.locator('input[type="file"][aria-label="Open .docx from computer"]').setInputFiles({ name, mimeType: MIME, buffer: await createCorpusDocx(fixture.body) });
+    const supplementaryParts = 'supplementaryParts' in fixture;
+    await page.locator('input[type="file"][aria-label="Open .docx from computer"]').setInputFiles({ name, mimeType: MIME, buffer: await createCorpusDocx(fixture.body, supplementaryParts) });
     await expect(page.getByRole('textbox', { name: 'Document name' })).toHaveValue(name);
-    const editor = page.locator('.ProseMirror').first();
+    const editor = page.locator('.paged-editor__hidden-pm .ProseMirror').first();
     await expect(editor).toBeVisible();
     for (const text of fixture.texts) await expect(editor).toContainText(text);
     // ProseMirror also inserts an empty separator img after inline nodes.
@@ -27,7 +43,7 @@ for (const fixture of DOCX_CORPUS) {
     documents.own(created.id);
     await expect.poll(() => new URL(page.url()).searchParams.get('documentId')).toBe(created.id);
 
-    const persisted = await request.get(`http://127.0.0.1:4175/api/documents/${created.id}/content`);
+    const persisted = await request.get(`${API_ORIGIN}/api/documents/${created.id}/content`);
     expect(persisted.status()).toBe(200);
     const persistedZip = await JSZip.loadAsync(await persisted.body());
     const xml = await persistedZip.file('word/document.xml')!.async('string');
@@ -40,6 +56,7 @@ for (const fixture of DOCX_CORPUS) {
       expect(xml).toMatch(/<w:b(?:\s|\/|>)/);
       expect(await persistedZip.file('word/_rels/document.xml.rels')!.async('string')).toContain('https://example.com/reference?q=contract');
     }
+    if (supplementaryParts) await expectSupplementaryParts(persistedZip, xml);
 
     await page.evaluate(() => {
       const original = URL.createObjectURL;
@@ -67,6 +84,7 @@ for (const fixture of DOCX_CORPUS) {
       for (const text of fixture.texts) expect(exportedXml).toContain(text);
       expect(exportedXml.match(/<w:drawing[\s>]/g) ?? []).toHaveLength(fixture.images);
       expect(exportedXml.match(/<w:tbl[\s>]/g) ?? []).toHaveLength(fixture.tables);
+      if (supplementaryParts) await expectSupplementaryParts(exportedZip, exportedXml);
       await page.locator('input[type="file"][aria-label="Open .docx from computer"]').setInputFiles({ name: `Reimport ${name}`, mimeType: MIME, buffer: exported });
       await expect(page.getByRole('textbox', { name: 'Document name' })).toHaveValue(`Reimport ${name}`);
       for (const text of fixture.texts) await expect(editor).toContainText(text);

@@ -1,6 +1,7 @@
+import { API_ORIGIN } from './fixtures/apiOrigin';
 import { createDocxFixture, expect, test } from './fixtures/documents';
 
-const API_BASE = 'http://127.0.0.1:4175';
+const API_BASE = API_ORIGIN;
 
 test('open a saved document, duplicate it, and reopen after reload', async ({ page, documents }) => {
     test.skip(

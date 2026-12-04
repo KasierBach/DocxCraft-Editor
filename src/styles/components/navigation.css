@@ -24,7 +24,7 @@
   font-size: 0.65rem;
   font-weight: 900;
   text-transform: uppercase;
-  color: var(--nb-blue);
+  color: var(--nb-text-muted);
   cursor: pointer;
   letter-spacing: 0.05em;
   transition: all 150ms ease;
@@ -88,7 +88,7 @@
   padding: 20px;
   text-align: center;
   font-weight: 600;
-  color: var(--nb-text-faint);
+  color: var(--nb-text-muted);
   border: 2px dashed var(--nb-text-faint);
 }
 
@@ -116,6 +116,7 @@
 
 .anchor-button[data-active='true'] {
   background: var(--nb-green);
+  color: var(--nb-accent-contrast);
   box-shadow: 1px 1px 0px var(--nb-black);
   transform: translate(1px, 1px);
 }
@@ -150,12 +151,17 @@
 
 .anchor-button[data-active='true'] .anchor-tag {
   background: var(--nb-hover-contrast);
+  color: inherit;
 }
 
 .anchor-id {
   font-size: 0.65rem;
   font-family: monospace;
-  color: var(--nb-scrollbar-thumb);
+  color: var(--nb-text-muted);
+}
+
+.anchor-button[data-active='true'] .anchor-id {
+  color: inherit;
 }
 
 /* ─── Custom Scrollbar ─── */

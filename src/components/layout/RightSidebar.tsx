@@ -63,7 +63,7 @@ export function RightSidebar({
   onJumpToMedia,
   onClose,
 }: RightSidebarProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const [isRestoringRecovery, setIsRestoringRecovery] = useState(false);
 
   const handleRestoreRecovery = useCallback(async () => {
@@ -104,7 +104,7 @@ export function RightSidebar({
       {recoverySnapshot && (
         <Panel title={t('documents.recoveryDraft')}>
           <p className="panel-copy">
-            {t('documents.recoveryAvailable', { time: formatDateTime(recoverySnapshot.savedAt) })}
+            {t('documents.recoveryAvailable', { time: formatDateTime(recoverySnapshot.savedAt, language) })}
           </p>
           <div className="saved-document-card__actions">
             <button

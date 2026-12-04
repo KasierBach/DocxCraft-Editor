@@ -1,7 +1,8 @@
+import { API_ORIGIN } from './fixtures/apiOrigin';
 import { expect, test } from './fixtures/browser';
 import JSZip from 'jszip';
 
-const API_BASE = 'http://127.0.0.1:4175';
+const API_BASE = API_ORIGIN;
 
 async function createDocxFixture(content: string) {
     const zip = new JSZip();

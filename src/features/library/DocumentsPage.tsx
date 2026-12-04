@@ -21,7 +21,7 @@ import { DOCUMENTS_KEY } from './queryKeys';
  * the existing deep link (`/app?source=saved&documentId=…`).
  */
 export function DocumentsPage() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
@@ -64,10 +64,12 @@ export function DocumentsPage() {
     navigate(`/app?source=saved&documentId=${encodeURIComponent(document.id)}`);
   };
 
-  const downloadDocument = async (document: SavedDocumentSummary) => {
-    const buffer = await readDocumentContent(document.id);
-    triggerBlobDownload(document.name, new Blob([buffer]));
-  };
+  const downloadDocument = useMutation({
+    mutationFn: async (document: SavedDocumentSummary) => {
+      const buffer = await readDocumentContent(document.id);
+      triggerBlobDownload(document.name, new Blob([buffer]));
+    },
+  });
 
   const documents = documentsQuery.data ?? [];
   const normalizedSearch = search.trim().toLowerCase();
@@ -229,7 +231,7 @@ export function DocumentsPage() {
                     <span className="saved-document-card__name">{document.name}</span>
                     <span className="saved-document-card__meta">
                       {formatBytes(document.sizeInBytes)} |{' '}
-                      {t('documents.updated', { date: formatDateTime(document.updatedAt) })}
+                      {t('documents.updated', { date: formatDateTime(document.updatedAt, language) })}
                     </span>
                     <span className="saved-document-card__meta">
                       {t('documents.versionsCount', { count: document.versionCount })}
@@ -239,7 +241,8 @@ export function DocumentsPage() {
                     <button
                       type="button"
                       className="action-button"
-                      onClick={() => void downloadDocument(document)}
+                      onClick={() => downloadDocument.mutate(document)}
+                      disabled={downloadDocument.isPending}
                       aria-label={t('documents.downloadLabel', { name: document.name })}
                     >
                       {t('documents.download')}
@@ -262,6 +265,15 @@ export function DocumentsPage() {
                     </button>
                   </div>
                 </>
+              )}
+              {downloadDocument.isError && downloadDocument.variables?.id === document.id && (
+                <p className="saved-document-card__warning" role="alert">{t('app.downloadFailed')}</p>
+              )}
+              {renameMutation.isError && renaming?.id === document.id && renameMutation.variables?.id === document.id && (
+                <p className="saved-document-card__warning" role="alert">{t('library.renameFailed')}</p>
+              )}
+              {deleteMutation.isError && confirmingDeleteId === document.id && deleteMutation.variables === document.id && (
+                <p className="saved-document-card__warning" role="alert">{t('library.deleteFailed')}</p>
               )}
             </li>
           ))}

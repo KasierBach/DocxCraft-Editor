@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { tmpdir } from 'node:os';
@@ -805,6 +805,22 @@ describe('buildDocumentApiApp', () => {
     }
   });
 
+  it('keeps liveness up when the configured document storage is unusable', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'docx-editor-ready-'));
+    tempDirectories.push(directory);
+    const storagePath = path.join(directory, 'not-a-directory');
+    await writeFile(storagePath, '');
+    const app = buildDocumentApiApp({ store: createDocumentStore({ rootDirectory: storagePath }) });
+    try {
+      expect((await app.inject('/api/health')).statusCode).toBe(200);
+      const readiness = await app.inject('/api/ready');
+      expect(readiness.statusCode).toBe(503);
+      expect(readiness.json()).toEqual({ status: 'not_ready', apiVersion: API_VERSION });
+    } finally {
+      await app.close();
+    }
+  });
+
   it('rejects empty, non-DOCX, and overlong uploads', async () => {
     const app = await createApp();
 
@@ -945,6 +961,28 @@ describe('buildDocumentApiApp', () => {
     }
   });
 
+  it('separates rate-limit buckets only for requests from a trusted proxy', async () => {
+    const storageDirectory = await mkdtemp(path.join(tmpdir(), 'docx-editor-proxy-'));
+    tempDirectories.push(storageDirectory);
+    const app = buildDocumentApiApp({
+      store: createDocumentStore({ rootDirectory: storageDirectory }),
+      rateLimitMaxRequests: 1,
+      trustedProxyIps: ['172.30.88.2'],
+    });
+    try {
+      const request = (remoteAddress: string, client: string) => app.inject({
+        method: 'GET', url: '/api/documents', remoteAddress, headers: { 'x-forwarded-for': client },
+      });
+      expect((await request('172.30.88.2', '192.0.2.1')).statusCode).toBe(200);
+      expect((await request('172.30.88.2', '192.0.2.1')).statusCode).toBe(429);
+      expect((await request('172.30.88.2', '192.0.2.2')).statusCode).toBe(200);
+      expect((await request('172.30.88.3', '192.0.2.3')).statusCode).toBe(200);
+      expect((await request('172.30.88.3', '192.0.2.4')).statusCode).toBe(429);
+    } finally {
+      await app.close();
+    }
+  });
+
   describe('static serving', () => {
     async function createStaticApp() {
       const storageDirectory = await mkdtemp(path.join(tmpdir(), 'docx-editor-static-'));
@@ -953,7 +991,7 @@ describe('buildDocumentApiApp', () => {
       const staticDirectory = await mkdtemp(path.join(tmpdir(), 'docx-editor-dist-'));
       tempDirectories.push(staticDirectory);
       const { mkdir, writeFile } = await import('node:fs/promises');
-      await writeFile(path.join(staticDirectory, 'index.html'), '<!doctype html><title>DocxCraft</title>');
+      await writeFile(path.join(staticDirectory, 'index.html'), '<!doctype html><head><title>DocxCraft</title><meta property="og:image" content="/screenshot.png"></head>');
       await writeFile(path.join(staticDirectory, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
       await mkdir(path.join(staticDirectory, 'assets'));
       await writeFile(path.join(staticDirectory, 'assets', 'index-abc123.js'), 'console.log("app");');
@@ -1002,9 +1040,11 @@ describe('buildDocumentApiApp', () => {
       const app = await createStaticApp();
 
       try {
-        const response = await app.inject({ method: 'GET', url: '/settings/profile' });
-        expect(response.statusCode).toBe(200);
-        expect(response.headers['x-robots-tag']).toBe('noindex, nofollow');
+        for (const url of ['/settings/profile', '/signup']) {
+          const response = await app.inject({ method: 'GET', url });
+          expect(response.statusCode).toBe(200);
+          expect(response.headers['x-robots-tag']).toBe('noindex, nofollow');
+        }
       } finally {
         await app.close();
       }
@@ -1040,13 +1080,20 @@ describe('buildDocumentApiApp', () => {
       }
     });
 
-    it('falls back to index.html for unknown non-API paths but keeps API 404s', async () => {
+    it('returns a page-specific head and real 404s for unknown web and API paths', async () => {
       const app = await createStaticApp();
 
       try {
-        const deepLink = await app.inject({ method: 'GET', url: '/some/client/route' });
-        expect(deepLink.statusCode).toBe(200);
-        expect(deepLink.body).toContain('DocxCraft');
+        const docs = await app.inject({ method: 'GET', url: '/docs?from=landing', headers: { host: 'editor.example.test' } });
+        expect(docs.statusCode).toBe(200);
+        expect(docs.body).toContain('<title>Documentation · DocxCraft</title>');
+        expect(docs.body).toContain('content="http://editor.example.test/screenshot.png"');
+        expect(docs.body).toContain('rel="canonical" href="http://editor.example.test/docs"');
+
+        const missing = await app.inject({ method: 'GET', url: '/some/client/route' });
+        expect(missing.statusCode).toBe(404);
+        expect(missing.body).toContain('<title>Page not found · DocxCraft</title>');
+        expect(missing.headers.link).toBeUndefined();
 
         const apiNotFound = await app.inject({ method: 'GET', url: '/api/unknown' });
         expect(apiNotFound.statusCode).toBe(404);

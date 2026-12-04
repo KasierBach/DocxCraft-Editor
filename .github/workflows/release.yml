@@ -16,12 +16,41 @@ concurrency:
 
 permissions:
   contents: write
-
-env:
-  PLAYWRIGHT_BROWSERS_PATH: /home/runner/.cache/ms-playwright
+  packages: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Verify tag and pin its revision
+        id: revision
+        run: |
+          VERSION="v$(node -p "require('./package.json').version")"
+          test "$VERSION" = "$RELEASE_TAG"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  quality:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+
+  image:
+    needs: [version, quality]
+    uses: ./.github/workflows/docker.yml
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
   release:
+    needs: [version, image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -29,34 +58,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ needs.version.outputs.sha }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-
-      - name: Verify tag matches package version
-        run: |
-          VERSION="v$(node -p "require('./package.json').version")"
-          if [ "$VERSION" != "$RELEASE_TAG" ]; then
-            echo "::error::Tag ${RELEASE_TAG} does not match package.json version ${VERSION}."
-            exit 1
-          fi
-
       - run: npm ci
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium firefox webkit
-      - run: npm audit --audit-level=high
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run test:coverage
-      - run: npm run test:e2e
       - run: npm run build
 
       - name: Package release bundle

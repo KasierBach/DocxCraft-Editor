@@ -1,4 +1,4 @@
-import type { PrismaClient } from './generated/prisma/client.ts';
+import { Prisma, type PrismaClient } from './generated/prisma/client.ts';
 
 export type OAuthProfile = {
   provider: string;
@@ -32,71 +32,58 @@ export class AccountService {
     return { id: user.id, createdAt: user.createdAt };
   }
 
-  /**
-   * Resolves the user for an OAuth profile: reuse the linked account, else adopt
-   * an existing non-anonymous user with the same email, else create a new user.
-   */
+  /** The provider subject determines account ownership. A verified email can receive shares. */
   async findOrCreateUserFromProfile(profile: OAuthProfile): Promise<SignedInAccount> {
-    const linked = await this.prisma.oAuthAccount.findUnique({
-      where: {
-        provider_providerAccountId: {
-          provider: profile.provider,
-          providerAccountId: profile.providerAccountId,
-        },
-      },
-      include: { user: true },
-    });
+    const identity = { provider: profile.provider, providerAccountId: profile.providerAccountId };
+    const verifiedEmail = profile.emailVerified ? profile.email?.trim().toLowerCase() || null : null;
 
-    if (linked && !linked.user.deletedAt) {
-      await this.refreshProfile(linked.userId, profile);
-      return { userId: linked.userId, created: false };
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const linked = await tx.oAuthAccount.findUnique({
+            where: { provider_providerAccountId: identity },
+            include: { user: { select: { deletedAt: true } } },
+          });
+          if (linked?.user.deletedAt) throw new Error('This account is no longer available.');
+
+          const claimed = verifiedEmail
+            ? await tx.user.findUnique({ where: { email: verifiedEmail }, select: { id: true } })
+            : null;
+          const email = claimed && claimed.id !== linked?.userId ? null : verifiedEmail;
+          const data = { email, emailVerified: email !== null, name: profile.name ?? undefined, avatarUrl: profile.avatarUrl ?? undefined };
+          if (linked) {
+            await tx.user.update({ where: { id: linked.userId }, data });
+            return { userId: linked.userId, created: false };
+          }
+
+          const user = await tx.user.create({ data: { ...data, oauthAccounts: { create: identity } } });
+          return { userId: user.id, created: true };
+        });
+      } catch (error) {
+        // A simultaneous sign-in may have claimed this subject or email first.
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002' || attempt >= 2) throw error;
+      }
     }
-
-    // Emails are stored lower-cased so the lookup is case-insensitive.
-    const email = profile.email?.trim().toLowerCase() ?? null;
-    const existingUser = email
-      ? await this.prisma.user.findFirst({
-          where: { email, deletedAt: null, isAnonymous: false },
-        })
-      : null;
-
-    return this.prisma.$transaction(async (tx) => {
-      const user =
-        existingUser ??
-        (await tx.user.create({
-          data: {
-            email,
-            emailVerified: profile.emailVerified,
-            name: profile.name,
-            avatarUrl: profile.avatarUrl,
-            isAnonymous: false,
-          },
-        }));
-
-      await tx.oAuthAccount.create({
-        data: {
-          userId: user.id,
-          provider: profile.provider,
-          providerAccountId: profile.providerAccountId,
-        },
-      });
-
-      return { userId: user.id, created: !existingUser };
-    });
   }
 
   /**
    * Moves a guest's documents to the signed-in account and removes the guest.
    * Documents are reassigned before the delete so the cascade removes nothing.
-   * Returns the number of documents claimed.
+   * Returns the number of documents claimed, or null if the guest cannot be claimed.
    */
   async mergeGuestIntoUser(guestUserId: string, userId: string) {
-    if (guestUserId === userId) return 0;
-
-    const guest = await this.prisma.user.findUnique({ where: { id: guestUserId } });
-    if (!guest?.isAnonymous) return 0;
+    if (guestUserId === userId) return null;
 
     return this.prisma.$transaction(async (tx) => {
+      // Reassignment must serialize with writes for both accounts.
+      await tx.$queryRaw`SELECT id FROM users WHERE id IN (${guestUserId}::uuid, ${userId}::uuid) ORDER BY id FOR NO KEY UPDATE`;
+      // Only one upgrade can claim the guest and receive the draft handoff.
+      const claimed = await tx.user.updateMany({
+        where: { id: guestUserId, isAnonymous: true },
+        data: { isAnonymous: false },
+      });
+      if (claimed.count === 0) return null;
+
       const moved = await tx.document.updateMany({
         where: { ownerId: guestUserId },
         data: { ownerId: userId },
@@ -106,20 +93,9 @@ export class AccountService {
     });
   }
 
-  private async refreshProfile(userId: string, profile: OAuthProfile) {
-    await this.prisma.user.update({
-      where: { id: userId },
-      data: {
-        name: profile.name ?? undefined,
-        avatarUrl: profile.avatarUrl ?? undefined,
-        emailVerified: profile.emailVerified || undefined,
-      },
-    });
-  }
-
   /**
    * Sets the display name. A provider sign-in may overwrite it later:
-   * `refreshProfile` writes `name` from the OAuth profile on every sign-in.
+   * a later OAuth sign-in refreshes `name` when the provider supplies one.
    */
   async updateDisplayName(userId: string, displayName: string) {
     return this.prisma.user.update({

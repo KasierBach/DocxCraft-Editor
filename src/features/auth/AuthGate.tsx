@@ -1,7 +1,10 @@
-import { lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 
+import { MISSING_SITE_PAGE, resolveSitePage, SITE_PAGES, SITE_PATHS as GATE_PATHS } from '../../../shared/sitePages';
+import { useTranslation } from '../../i18n';
 import { readAuthSession, type AuthProvider, type AuthSessionUser } from '../../lib/documentApi';
+import { transferGuestRecoverySnapshots, type RecoveryScope } from '../../lib/recoveryStore';
 import { ChangelogPage } from '../landing/ChangelogPage';
 import { DocsPage } from '../landing/DocsPage';
 import { LandingPage } from '../landing/LandingPage';
@@ -27,6 +30,7 @@ type AuthGateProps = {
 const OVERLAY_STORAGE_KEY = 'docxcraft:open-page';
 
 const OVERLAY_PAGES: readonly AppPage[] = ['landing', 'docs', 'changelog', 'privacy', 'terms'];
+const OVERLAY_CONTROLS = 'a[href], button, input, select, textarea, summary, [tabindex]';
 
 function readStoredOverlayPage(): AppPage | null {
   try {
@@ -50,63 +54,6 @@ function storeOverlayPage(page: AppPage | null) {
   }
 }
 
-/** URL for each gate page; the gate is driven entirely by the current path. */
-const GATE_PATHS = {
-  app: '/app',
-  library: '/documents',
-  settings: '/settings',
-  landing: '/',
-  setup: '/setup',
-  signin: '/login',
-  signup: '/signup',
-  privacy: '/privacy',
-  terms: '/terms',
-  docs: '/docs',
-  changelog: '/changelog',
-} as const;
-
-type GateView =
-  | 'app'
-  | 'library'
-  | 'settings'
-  | 'landing'
-  | 'setup'
-  | 'signin'
-  | 'privacy'
-  | 'terms'
-  | 'docs'
-  | 'changelog';
-
-function viewForPath(pathname: string): GateView {
-  // `/settings` and every `/settings/<section>` share the profile page.
-  if (pathname === GATE_PATHS.settings || pathname.startsWith(`${GATE_PATHS.settings}/`)) {
-    return 'settings';
-  }
-
-  switch (pathname) {
-    case GATE_PATHS.app:
-      return 'app';
-    case GATE_PATHS.library:
-      return 'library';
-    case GATE_PATHS.setup:
-      return 'setup';
-    case GATE_PATHS.signin:
-      return 'signin';
-    case GATE_PATHS.signup:
-      return 'signin';
-    case GATE_PATHS.privacy:
-      return 'privacy';
-    case GATE_PATHS.terms:
-      return 'terms';
-    case GATE_PATHS.docs:
-      return 'docs';
-    case GATE_PATHS.changelog:
-      return 'changelog';
-    default:
-      return 'landing';
-  }
-}
-
 /**
  * Owns the unauthenticated experience (passphrase gate) and routes the public
  * pages by URL: landing, docs, changelog, policies, sign-in, the documents
@@ -117,6 +64,7 @@ function viewForPath(pathname: string): GateView {
  * the open document, and unsaved edits are never unmounted.
  */
 export function AuthGate({ children }: AuthGateProps) {
+  const { t } = useTranslation();
   const location = useLocation();
   const navigate = useNavigate();
   const [isChecking, setIsChecking] = useState(true);
@@ -124,20 +72,35 @@ export function AuthGate({ children }: AuthGateProps) {
   const [authenticated, setAuthenticated] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [user, setUser] = useState<AuthSessionUser | null>(null);
+  const [recoveryScope, setRecoveryScope] = useState<RecoveryScope>(null);
   const [providers, setProviders] = useState<AuthProvider[]>([]);
   const [overlayPage, setOverlayPage] = useState<AppPage | null>(readStoredOverlayPage);
-  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const overlayRef = useRef<HTMLDialogElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const page = resolveSitePage(location.pathname);
+  const view = page === 'signup' ? 'signin' : page;
+  const metadata = page ? SITE_PAGES[page] : MISSING_SITE_PAGE;
+  const isPublic = metadata.indexable || !page;
+  const overlayVisible = Boolean(overlayPage) && !isChecking && (!isAuthGated || authenticated) &&
+    (view === 'app' || view === 'library' || view === 'settings');
 
   const loadSession = useCallback(() => {
     let cancelled = false;
 
     void readAuthSession()
-      .then((session) => {
+      .then(async (session) => {
+        if (cancelled) return;
+        const sessionUser = session.user;
+        if (sessionUser && !sessionUser.isAnonymous && session.recoveryGuestId) {
+          await transferGuestRecoverySnapshots(`account:${session.recoveryGuestId}`, `account:${sessionUser.id}`)
+            .catch(() => undefined); // The old copy remains available for a later retry.
+        }
         if (cancelled) return;
         setIsAuthGated(session.authRequired);
         setNeedsSetup(session.needsSetup);
         setAuthenticated(!session.authRequired || session.authenticated);
-        setUser(session.user ?? null);
+        setUser(sessionUser ?? null);
+        setRecoveryScope(sessionUser ? `account:${sessionUser.id}` : 'local');
         setProviders(session.providers ?? []);
       })
       .catch(() => {
@@ -153,8 +116,14 @@ export function AuthGate({ children }: AuthGateProps) {
   }, []);
 
   useEffect(() => loadSession(), [loadSession]);
+  useEffect(() => {
+    document.title = metadata.title;
+    document.querySelector('meta[name="description"]')?.setAttribute('content', metadata.description);
+    document.querySelector('meta[name="robots"]')?.setAttribute('content', metadata.indexable ? 'index, follow' : 'noindex, nofollow');
+  }, [metadata]);
 
   const openPage = useCallback((page: AppPage) => {
+    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     storeOverlayPage(page);
     setOverlayPage(page);
   }, []);
@@ -166,43 +135,54 @@ export function AuthGate({ children }: AuthGateProps) {
   const openSettings = useCallback(() => navigate(GATE_PATHS.settings), [navigate]);
   const openSignIn = useCallback(() => navigate(GATE_PATHS.signin), [navigate]);
 
-  // Escape closes the overlay and stops there, so editor drawers and menus
-  // behind it keep their own Escape handling untouched. Focus moves into the
-  // overlay so keyboard users are not left on the now-closed menu trigger.
-  useEffect(() => {
-    if (!overlayPage) {
-      return undefined;
+  useLayoutEffect(() => {
+    const dialog = overlayRef.current;
+    if (!overlayVisible || !dialog) return;
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else {
+      dialog.setAttribute('open', '');
+      dialog.setAttribute('tabindex', '-1');
+      dialog.focus();
     }
 
-    overlayRef.current?.focus();
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') {
-        return;
-      }
-
-      event.stopPropagation();
-      closePage();
+    return () => {
+      if (typeof dialog.close === 'function') dialog.close();
+      if (returnFocusRef.current?.isConnected) returnFocusRef.current.focus({ preventScroll: true });
     };
-
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [closePage, overlayPage]);
+  }, [overlayVisible]);
 
   const isAnonymous = user?.isAnonymous ?? false;
   const contextValue = useMemo(
-    () => ({ isAuthGated, openPage, closePage, openLibrary, openSettings, openSignIn, providers, isAnonymous }),
-    [closePage, isAnonymous, isAuthGated, openLibrary, openPage, openSettings, openSignIn, providers],
+    () => ({ isAuthGated, openPage, closePage, openLibrary, openSettings, openSignIn, providers, isAnonymous, recoveryScope }),
+    [closePage, isAnonymous, isAuthGated, openLibrary, openPage, openSettings, openSignIn, providers, recoveryScope],
   );
 
   const overlay = overlayPage ? (
-    <div
+    <dialog
       ref={overlayRef}
       className="app-overlay"
-      role="dialog"
       aria-modal="true"
       aria-label="Information page"
-      tabIndex={-1}
+      onCancel={(event) => {
+        event.preventDefault();
+        closePage();
+      }}
+      onKeyDown={(event) => {
+        // Prevent shortcuts in the editor behind this modal from running.
+        event.stopPropagation();
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closePage();
+          return;
+        }
+        if (event.key !== 'Tab') return;
+        const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(OVERLAY_CONTROLS)]
+          .filter((control) => control.tabIndex >= 0 && !control.matches(':disabled') && control.getClientRects().length > 0);
+        const end = event.shiftKey ? controls[0] : controls.at(-1);
+        if (document.activeElement !== end) return;
+        event.preventDefault();
+        (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+      }}
     >
       {overlayPage === 'landing' && (
         <LandingPage
@@ -220,14 +200,14 @@ export function AuthGate({ children }: AuthGateProps) {
       {overlayPage === 'changelog' && <ChangelogPage onBack={closePage} />}
       {overlayPage === 'privacy' && <PrivacyPolicy onBack={closePage} />}
       {overlayPage === 'terms' && <TermsOfUse onBack={closePage} />}
-    </div>
+    </dialog>
   ) : null;
 
-  if (isChecking) {
+  if (isChecking && !isPublic) {
     return <div className="login-screen" aria-hidden="true" />;
   }
 
-  if (isAuthGated && !authenticated) {
+  if (isAuthGated && !authenticated && !isPublic) {
     const reload = () => {
       setIsChecking(true);
       loadSession();
@@ -240,11 +220,9 @@ export function AuthGate({ children }: AuthGateProps) {
     );
   }
 
-  const view = viewForPath(location.pathname);
-
   if (view === 'app' || view === 'library' || view === 'settings') {
     return (
-      <AuthGateContext.Provider value={contextValue}>
+      <AuthGateContext.Provider key={recoveryScope ?? 'unverified'} value={contextValue}>
         {view === 'app' ? (
           children
         ) : view === 'library' ? (
@@ -280,7 +258,6 @@ export function AuthGate({ children }: AuthGateProps) {
     case 'changelog':
       return <ChangelogPage onBack={() => navigate(GATE_PATHS.landing)} />;
     case 'landing':
-    default:
       return (
         <LandingPage
           needsSetup={needsSetup}
@@ -292,6 +269,17 @@ export function AuthGate({ children }: AuthGateProps) {
           onShowPrivacy={() => navigate(GATE_PATHS.privacy)}
           onShowTerms={() => navigate(GATE_PATHS.terms)}
         />
+      );
+    default:
+      return (
+        <main className="policy-page">
+          <article className="policy-card">
+            <h1>{t('error.pageNotFound')}</h1>
+            <button type="button" className="action-button" onClick={() => navigate(GATE_PATHS.landing)}>
+              {t('error.backHome')}
+            </button>
+          </article>
+        </main>
       );
   }
 }

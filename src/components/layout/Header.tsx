@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState, type ChangeEvent, type FocusEvent as
 import type { EditorMode } from '@eigenpal/docx-editor-react';
 import { Breadcrumbs } from './Breadcrumbs';
 import { LanguageSwitcher } from '../ui/LanguageSwitcher';
+import type { ApiStatus } from '../../hooks/useApiStatus';
 import { useTranslation } from '../../i18n';
 import '../../styles/layout/breadcrumbs.css';
 
@@ -15,7 +16,7 @@ type HeaderProps = {
   documentName: string;
   onDocumentNameChange: (name: string) => void;
   isDirty: boolean;
-  apiStatus: 'checking' | 'connected' | 'offline';
+  apiStatus: ApiStatus;
   onLoadSample: () => void;
   onReload: () => void;
   canReload: boolean;
@@ -58,6 +59,8 @@ function getApiStatusLabel(apiStatus: HeaderProps['apiStatus'], t: Translate) {
       return t('header.apiOnline');
     case 'offline':
       return t('header.apiOffline');
+    case 'unavailable':
+      return t('header.apiUnavailable');
     case 'checking':
     default:
       return t('header.apiChecking');
@@ -552,6 +555,7 @@ function HeaderComponent({
                     className="action-button toolbar-dropdown__button"
                     onClick={() => {
                       closeMenus();
+                      utilityTriggerRef.current?.focus({ preventScroll: true });
                       onShowAssistant();
                     }}
                   >
@@ -566,6 +570,7 @@ function HeaderComponent({
                     className="action-button toolbar-dropdown__button"
                     onClick={() => {
                       closeMenus();
+                      utilityTriggerRef.current?.focus({ preventScroll: true });
                       onShowDocs();
                     }}
                   >
@@ -579,6 +584,7 @@ function HeaderComponent({
                     className="action-button toolbar-dropdown__button"
                     onClick={() => {
                       closeMenus();
+                      utilityTriggerRef.current?.focus({ preventScroll: true });
                       onShowChangelog();
                     }}
                   >
@@ -592,6 +598,7 @@ function HeaderComponent({
                     className="action-button toolbar-dropdown__button"
                     onClick={() => {
                       closeMenus();
+                      utilityTriggerRef.current?.focus({ preventScroll: true });
                       onShowHome();
                     }}
                   >

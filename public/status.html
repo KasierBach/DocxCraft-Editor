@@ -11,7 +11,12 @@
       h1 { margin-top: 0; }
       [data-state="ok"] { color: #176b3a; }
       [data-state="error"] { color: #a52a2a; }
-      @media (prefers-color-scheme: dark) { body { background: #1e1d1a; color: #f4f0e8; } main { background: #292722; border-color: #4b473f; } }
+      @media (prefers-color-scheme: dark) {
+        body { background: #1e1d1a; color: #f4f0e8; }
+        main { background: #292722; border-color: #4b473f; }
+        [data-state="ok"] { color: #91e5ad; }
+        [data-state="error"] { color: #ffabab; }
+      }
     </style>
   </head>
   <body>
@@ -19,23 +24,8 @@
       <h1>DocxCraft status</h1>
       <p id="health" aria-live="polite">Checking API health…</p>
       <p id="ready" aria-live="polite">Checking storage readiness…</p>
-      <p><a href="/">Return to editor</a></p>
+      <p><a href="/app">Return to editor</a></p>
     </main>
-    <script>
-      async function check(path, elementId, label) {
-        const element = document.getElementById(elementId);
-        try {
-          const response = await fetch(path, { cache: 'no-store' });
-          const body = await response.json();
-          element.dataset.state = response.ok ? 'ok' : 'error';
-          element.textContent = `${label}: ${body.status ?? response.status}`;
-        } catch {
-          element.dataset.state = 'error';
-          element.textContent = `${label}: unavailable`;
-        }
-      }
-      void check('/api/health', 'health', 'API');
-      void check('/api/ready', 'ready', 'Storage');
-    </script>
+    <script src="/status.js" defer></script>
   </body>
 </html>

@@ -41,6 +41,7 @@ services:
     environment:
       NODE_ENV: production
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      TRUSTED_PROXY_IPS: ${CADDY_PROXY_IPV4:-172.30.88.2}
       # Hosted storage: metadata in Postgres, .docx blobs on the data volume.
       DOCUMENT_STORE: postgres
       DATABASE_URL: postgres://docxcraft:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/docxcraft
@@ -54,6 +55,13 @@ services:
       SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-30}
       MAX_DOCUMENTS_PER_USER: ${MAX_DOCUMENTS_PER_USER:-100}
       MAX_STORAGE_BYTES_PER_USER: ${MAX_STORAGE_BYTES_PER_USER:-104857600}
+      AI_ENABLED: ${AI_ENABLED:-false}
+      AI_PROVIDERS: ${AI_PROVIDERS:-}
+      AI_PROVIDER: ${AI_PROVIDER:-openai-compatible}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_MODEL: ${AI_MODEL:-gpt-4o-mini}
+      AI_MAX_REQUESTS_PER_HOUR: ${AI_MAX_REQUESTS_PER_HOUR:-30}
       # Hosted mode has no passphrase gate. Only self-hosted instances set `claim`.
       AUTH_MODE: "off"
     volumes:
@@ -63,6 +71,9 @@ services:
         condition: service_completed_successfully
     expose:
       - "4175"
+    networks:
+      - default
+      - proxy
     restart: unless-stopped
 
   caddy:
@@ -80,8 +91,18 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     depends_on:
-      - app
+      app:
+        condition: service_healthy
+    networks:
+      proxy:
+        ipv4_address: ${CADDY_PROXY_IPV4:-172.30.88.2}
     restart: unless-stopped
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: ${CADDY_PROXY_SUBNET:-172.30.88.0/24}
 
 volumes:
   docxcraft-data:

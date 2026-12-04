@@ -85,19 +85,39 @@ describe.skipIf(!hasDatabase)('AccountService (integration)', () => {
     expect(user.name).toBe('Updated Name');
   });
 
-  it('links to an existing user matched by email (case-insensitive)', async () => {
-    const existing = await prisma.user.create({
-      data: { email: 'user@example.com', isAnonymous: false },
-    });
-
+  it('keeps provider subjects separate even when both report the same verified email', async () => {
+    const existing = await accounts.findOrCreateUserFromProfile(googleProfile());
     const result = await accounts.findOrCreateUserFromProfile(
       googleProfile({ provider: 'github', providerAccountId: 'gh-1', email: 'USER@example.com' }),
     );
 
-    expect(result.userId).toBe(existing.id);
-    expect(result.created).toBe(false);
+    expect(result.userId).not.toBe(existing.userId);
+    expect(result.created).toBe(true);
+    expect(await prisma.user.findUnique({ where: { id: result.userId } })).toMatchObject({ email: null, emailVerified: false });
+    expect(await prisma.oAuthAccount.count({ where: { userId: existing.userId } })).toBe(1);
+  });
+
+  it('converges on one account during simultaneous sign-ins for the same subject', async () => {
+    const results = await Promise.all([
+      accounts.findOrCreateUserFromProfile(googleProfile()),
+      accounts.findOrCreateUserFromProfile(googleProfile()),
+    ]);
+    expect(results[0].userId).toBe(results[1].userId);
+    expect(results.filter(({ created }) => created)).toHaveLength(1);
     expect(await prisma.user.count()).toBe(1);
-    expect(await prisma.oAuthAccount.count({ where: { userId: existing.id } })).toBe(1);
+  });
+
+  it('refreshes email verification only from the returning provider subject', async () => {
+    const profile = googleProfile({ emailVerified: false });
+    const first = await accounts.findOrCreateUserFromProfile(profile);
+    expect(await prisma.user.findUnique({ where: { id: first.userId } })).toMatchObject({ email: null, emailVerified: false });
+
+    const second = await accounts.findOrCreateUserFromProfile({ ...profile, emailVerified: true });
+    expect(second.userId).toBe(first.userId);
+    expect(await prisma.user.findUnique({ where: { id: first.userId } })).toMatchObject({ email: 'user@example.com', emailVerified: true });
+
+    await accounts.findOrCreateUserFromProfile(profile);
+    expect(await prisma.user.findUnique({ where: { id: first.userId } })).toMatchObject({ email: null, emailVerified: false });
   });
 
   it('moves a guest’s documents to the account and removes the guest', async () => {
@@ -122,15 +142,27 @@ describe.skipIf(!hasDatabase)('AccountService (integration)', () => {
     const a = await prisma.user.create({ data: { email: 'a@example.com' } });
     const b = await prisma.user.create({ data: { email: 'b@example.com' } });
 
-    expect(await accounts.mergeGuestIntoUser(a.id, b.id)).toBe(0);
+    expect(await accounts.mergeGuestIntoUser(a.id, b.id)).toBeNull();
     expect(await prisma.user.count()).toBe(2);
+  });
+
+  it('grants one account the merge even when two sessions claim a guest without saved documents', async () => {
+    const guest = await accounts.createGuest();
+    const a = await prisma.user.create({ data: { email: 'a@example.com' } });
+    const b = await prisma.user.create({ data: { email: 'b@example.com' } });
+
+    const claims = await Promise.all([
+      accounts.mergeGuestIntoUser(guest.id, a.id),
+      accounts.mergeGuestIntoUser(guest.id, b.id),
+    ]);
+
+    expect(claims).toEqual(expect.arrayContaining([0, null]));
+    expect(await prisma.user.findUnique({ where: { id: guest.id } })).toBeNull();
   });
 
   it('lists linked providers and protects the last sign-in method', async () => {
     const { userId } = await accounts.findOrCreateUserFromProfile(googleProfile());
-    await accounts.findOrCreateUserFromProfile(
-      googleProfile({ provider: 'github', providerAccountId: 'gh-1' }),
-    );
+    await prisma.oAuthAccount.create({ data: { userId, provider: 'github', providerAccountId: 'gh-1' } });
 
     const linked = await accounts.listLinkedProviders(userId);
     expect(linked.map((entry) => entry.provider)).toEqual(['google', 'github']);

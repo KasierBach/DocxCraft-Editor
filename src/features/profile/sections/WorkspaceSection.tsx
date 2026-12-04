@@ -29,7 +29,7 @@ function recentlyUpdated(documents: SavedDocumentSummary[]) {
 
 /** Documents the visitor can continue, capped so the full library stays at /documents. */
 export function WorkspaceSection() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const navigate = useNavigate();
   const documentsQuery = useQuery({ queryKey: DOCUMENTS_KEY, queryFn: listDocuments });
   const usageQuery = useQuery({
@@ -117,7 +117,7 @@ export function WorkspaceSection() {
                       {document.name}
                     </button>
                   </td>
-                  <td>{formatDateTime(document.updatedAt)}</td>
+                  <td>{formatDateTime(document.updatedAt, language)}</td>
                   <td>{document.versionCount}</td>
                   <td>{formatBytes(document.sizeInBytes)}</td>
                 </tr>
@@ -139,6 +139,7 @@ export function WorkspaceSection() {
             {formatBytes(usageQuery.data.bytes)}
             {usageQuery.data.limits && ` / ${formatBytes(usageQuery.data.limits.maxStorageBytes)}`}
           </p>
+          <p className="panel-copy">{t('profile.workspaceUsageScope')}</p>
         </section>
       )}
       <WorkspaceToolsPanel />

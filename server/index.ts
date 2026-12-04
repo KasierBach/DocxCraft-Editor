@@ -115,6 +115,7 @@ export async function startDocumentApiServer({
     workspace,
     ai: config.ai,
     errorTrackingUrl: config.errorTrackingUrl,
+    trustedProxyIps: config.trustedProxyIps,
     quotas: config.quotas,
     logger: createServerLoggerOptions({
       env: process.env.NODE_ENV,

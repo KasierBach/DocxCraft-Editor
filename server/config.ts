@@ -1,6 +1,20 @@
 import path from 'node:path';
+import { isIP } from 'node:net';
 
 import { z } from 'zod';
+
+const aiEndpoint = z.string().trim().pipe(z.url({ protocol: /^https?$/ })).refine((value) => {
+  const url = URL.parse(value);
+  return url !== null && !url.username && !url.password && !url.search && !url.hash;
+}, 'Use an HTTP(S) base URL without credentials, query, or fragment.');
+const aiProvidersSchema = z.array(z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
+  apiKey: z.string().trim().min(1),
+  baseUrl: aiEndpoint,
+  models: z.array(z.string().trim().min(1).max(160)).min(1),
+})).min(1).refine((providers) => new Set(providers.map((provider) => provider.id)).size === providers.length);
+
+export type AiProviderConfig = z.infer<typeof aiProvidersSchema>[number];
 
 const AppConfigSchema = z.object({
   DOCUMENT_STORE: z.enum(['file', 'postgres']).default('file'),
@@ -18,10 +32,18 @@ const AppConfigSchema = z.object({
   AI_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   AI_API_KEY: z.string().min(1).optional(),
   AI_PROVIDER: z.string().min(1).default('openai-compatible'),
-  AI_BASE_URL: z.string().url().default('https://api.openai.com/v1'),
+  AI_BASE_URL: aiEndpoint.optional(),
   AI_MODEL: z.string().min(1).default('gpt-4o-mini'),
+  AI_PROVIDERS: z.string().optional(),
   AI_MAX_REQUESTS_PER_HOUR: z.coerce.number().int().positive().default(30),
   ERROR_TRACKING_URL: z.string().url().optional(),
+  TRUSTED_PROXY_IPS: z.string().transform((value) => value.split(',').map((entry) => entry.trim()))
+    .refine((entries) => entries.every((entry) => {
+      const [address, prefix, extra] = entry.split('/');
+      const version = isIP(address);
+      return version !== 0 && extra === undefined && (prefix === undefined ||
+        (/^[1-9]\d*$/.test(prefix) && Number(prefix) <= (version === 4 ? 32 : 128)));
+    }), 'Use a comma-separated list of explicit proxy IP addresses or CIDRs.').optional(),
 });
 
 export const DEFAULT_MAX_DOCUMENTS_PER_USER = 100;
@@ -54,9 +76,11 @@ export type AppConfig = {
     provider: string;
     baseUrl: string;
     model: string;
+    providers?: AiProviderConfig[];
     maxRequestsPerHour: number;
   };
   errorTrackingUrl?: string;
+  trustedProxyIps?: string[];
 };
 
 function readOAuthClient(
@@ -92,6 +116,17 @@ export function resolveAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfi
     );
   }
 
+  let providers: AiProviderConfig[] | undefined;
+  if (parsed.data.AI_PROVIDERS) {
+    try {
+      providers = aiProvidersSchema.parse(JSON.parse(parsed.data.AI_PROVIDERS));
+    } catch {
+      throw new Error('Invalid environment configuration: AI_PROVIDERS must list unique provider IDs with a key, HTTP(S) base URL and allowed models.');
+    }
+  } else if (parsed.data.AI_ENABLED && parsed.data.AI_API_KEY && parsed.data.AI_PROVIDER !== 'openai-compatible' && !parsed.data.AI_BASE_URL) {
+    throw new Error('Invalid environment configuration: AI_BASE_URL is required for a custom AI_PROVIDER.');
+  }
+
   const dataDir = DATA_DIR ?? path.join(process.cwd(), 'data', 'documents');
   return {
     documentStore: DOCUMENT_STORE,
@@ -110,13 +145,15 @@ export function resolveAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfi
         parsed.data.MAX_STORAGE_BYTES_PER_USER ?? DEFAULT_MAX_STORAGE_BYTES_PER_USER,
     },
     ai: {
-      enabled: parsed.data.AI_ENABLED && Boolean(parsed.data.AI_API_KEY),
+      enabled: parsed.data.AI_ENABLED && Boolean(providers?.length || parsed.data.AI_API_KEY),
       apiKey: parsed.data.AI_API_KEY,
       provider: parsed.data.AI_PROVIDER,
-      baseUrl: parsed.data.AI_BASE_URL,
+      baseUrl: parsed.data.AI_BASE_URL ?? 'https://api.openai.com/v1',
       model: parsed.data.AI_MODEL,
+      providers,
       maxRequestsPerHour: parsed.data.AI_MAX_REQUESTS_PER_HOUR,
     },
     errorTrackingUrl: parsed.data.ERROR_TRACKING_URL,
+    trustedProxyIps: parsed.data.TRUSTED_PROXY_IPS,
   };
 }

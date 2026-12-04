@@ -11,5 +11,16 @@ docs
 .git
 .gitignore
 *.log
+**/.env*
+**/backup
+**/backups
+**/*.dump
+**/*.dump.gz
+**/*.backup
+**/*.bak
+**/*.sql.gz
+**/*.sql
+!prisma/migrations/**/migration.sql
+server/generated
 Dockerfile
 docker-compose.yml

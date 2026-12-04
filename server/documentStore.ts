@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
+import { checkStorageDirectory } from './blobStorage.ts';
 import { DOCX_EXTENSION, createDuplicateName, ensureDocxName } from './documentNaming.ts';
 import type {
   CreateDocumentStoreOptions,
@@ -101,8 +102,11 @@ export class FileDocumentStore implements DocumentStorePort {
   }
 
   async checkReady() {
+    await checkStorageDirectory(this.dataDir);
     try {
-      await stat(this.indexPath);
+      if (!(await stat(this.indexPath)).isFile()) {
+        throw new Error('Document storage index must be a file.');
+      }
     } catch (error) {
       if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
         return;

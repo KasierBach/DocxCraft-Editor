@@ -104,7 +104,7 @@
   font-size: 0.65rem;
   text-transform: uppercase;
   font-weight: 800;
-  color: var(--nb-text-faint);
+  color: var(--nb-text-muted);
   letter-spacing: 0.05em;
 }
 

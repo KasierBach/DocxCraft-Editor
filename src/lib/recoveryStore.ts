@@ -1,4 +1,6 @@
 export type RecoverySourceKind = 'sample' | 'local-file' | 'saved-document';
+export type RecoveryScope = 'local' | `account:${string}` | null;
+type VerifiedRecoveryScope = NonNullable<RecoveryScope>;
 
 export type RecoverySnapshot = {
   sourceKind: RecoverySourceKind;
@@ -29,10 +31,26 @@ const FALLBACK_STORAGE_KEY = 'docx-editor/recovery-snapshots';
 const LEGACY_FALLBACK_STORAGE_KEY = 'docx-editor/recovery-snapshot';
 const MAX_FALLBACK_SNAPSHOTS = 5;
 
-function snapshotKey(snapshot: RecoverySnapshotIdentity) {
-  return snapshot.documentId
+function snapshotKey(snapshot: RecoverySnapshotIdentity, scope: VerifiedRecoveryScope = 'local') {
+  const key = snapshot.documentId
     ? `saved-document:${snapshot.documentId}`
     : `${snapshot.sourceKind}:${snapshot.documentName}`;
+  return scope === 'local' ? key : `${scope}:${key}`;
+}
+
+export function sameRecoverySlot(left: RecoverySnapshotIdentity, right: RecoverySnapshotIdentity) {
+  return snapshotKey(left) === snapshotKey(right);
+}
+
+function recoveryKeyRange(scope: VerifiedRecoveryScope) {
+  // The upper bound is exclusive. ";" sorts directly after ":".
+  return scope === 'local'
+    ? IDBKeyRange.bound('local-file:', 'saved-document;', false, true)
+    : IDBKeyRange.bound(`${scope}:`, `${scope};`, false, true);
+}
+
+function fallbackStorageKey(scope: VerifiedRecoveryScope) {
+  return scope === 'local' ? FALLBACK_STORAGE_KEY : `${FALLBACK_STORAGE_KEY}/${scope}`;
 }
 
 /** The pre-IndexedDB single-slot format: one object under a singular key. */
@@ -106,23 +124,24 @@ function decodeArrayBuffer(base64: string) {
   return bytes.buffer;
 }
 
-function readFallbackSnapshots(): FallbackSnapshot[] {
+function readFallbackSnapshots(scope: VerifiedRecoveryScope): FallbackSnapshot[] {
   try {
-    const stored = JSON.parse(window.localStorage.getItem(FALLBACK_STORAGE_KEY) ?? '[]');
+    const stored = JSON.parse(window.localStorage.getItem(fallbackStorageKey(scope)) ?? '[]');
     return Array.isArray(stored) ? stored : [];
   } catch {
     return [];
   }
 }
 
-function writeFallbackSnapshots(snapshots: FallbackSnapshot[]) {
+function writeFallbackSnapshots(snapshots: FallbackSnapshot[], scope: VerifiedRecoveryScope) {
+  const key = fallbackStorageKey(scope);
   const ordered = [...snapshots].sort((left, right) => left.savedAt.localeCompare(right.savedAt));
 
   // Serialize each entry exactly once; retries then only re-join shorter
   // slices instead of re-serializing the full multi-megabyte payload.
   const serializedEntries = ordered.map((snapshot) => JSON.stringify(snapshot));
   if (serializedEntries.length === 0) {
-    window.localStorage.removeItem(FALLBACK_STORAGE_KEY);
+    window.localStorage.removeItem(key);
     return;
   }
 
@@ -131,7 +150,7 @@ function writeFallbackSnapshots(snapshots: FallbackSnapshot[]) {
   let lastError: unknown;
   for (let count = Math.min(serializedEntries.length, MAX_FALLBACK_SNAPSHOTS); count > 0; count -= 1) {
     try {
-      window.localStorage.setItem(FALLBACK_STORAGE_KEY, `[${serializedEntries.slice(-count).join(',')}]`);
+      window.localStorage.setItem(key, `[${serializedEntries.slice(-count).join(',')}]`);
       return;
     } catch (error) {
       if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') throw error;
@@ -192,8 +211,8 @@ function openRecoveryDatabase() {
   });
 }
 
-function readFallbackSnapshotList(): RecoverySnapshot[] {
-  return readFallbackSnapshots()
+function readFallbackSnapshotList(scope: VerifiedRecoveryScope): RecoverySnapshot[] {
+  return readFallbackSnapshots(scope)
     .map(({ bufferBase64, key: _key, ...snapshot }) => {
       try {
         return { ...snapshot, buffer: decodeArrayBuffer(bufferBase64) };
@@ -205,12 +224,12 @@ function readFallbackSnapshotList(): RecoverySnapshot[] {
     .filter((snapshot): snapshot is RecoverySnapshot => snapshot !== null);
 }
 
-async function readIndexedDbSnapshots(): Promise<RecoverySnapshot[]> {
+async function readIndexedDbSnapshots(scope: VerifiedRecoveryScope): Promise<RecoverySnapshot[]> {
   const database = await openRecoveryDatabase();
   try {
     const transaction = database.transaction(STORE_NAME, 'readonly');
     const stored = await requestResult<StoredRecoverySnapshot[]>(
-      transaction.objectStore(STORE_NAME).getAll(),
+      transaction.objectStore(STORE_NAME).getAll(recoveryKeyRange(scope)),
     );
     await transactionComplete(transaction);
     return stored.map(({ key: _key, ...snapshot }) => snapshot);
@@ -224,11 +243,11 @@ async function readIndexedDbSnapshots(): Promise<RecoverySnapshot[]> {
  * another's. A pre-IndexedDB single-slot entry still loads; a newer primary
  * entry for the same key wins over it.
  */
-async function readAllRecoverySnapshots(): Promise<RecoverySnapshot[]> {
-  if (typeof window === 'undefined') return [];
+async function readAllRecoverySnapshots(scope: RecoveryScope): Promise<RecoverySnapshot[]> {
+  if (typeof window === 'undefined' || scope === null) return [];
 
-  const primary = canUseIndexedDb() ? await readIndexedDbSnapshots() : readFallbackSnapshotList();
-  const legacy = readLegacyFallbackSnapshot();
+  const primary = canUseIndexedDb() ? await readIndexedDbSnapshots(scope) : readFallbackSnapshotList(scope);
+  const legacy = scope === 'local' ? readLegacyFallbackSnapshot() : null;
   const byKey = new Map<string, RecoverySnapshot>();
 
   if (legacy) byKey.set(snapshotKey(legacy), legacy);
@@ -237,9 +256,9 @@ async function readAllRecoverySnapshots(): Promise<RecoverySnapshot[]> {
   return [...byKey.values()].sort((left, right) => right.savedAt.localeCompare(left.savedAt));
 }
 
-/** Every recoverable draft in this browser, newest first. */
-export async function listRecoverySnapshots(): Promise<RecoverySnapshot[]> {
-  return readAllRecoverySnapshots();
+/** Recoverable drafts in the active scope, newest first. */
+export async function listRecoverySnapshots(scope: RecoveryScope = 'local'): Promise<RecoverySnapshot[]> {
+  return readAllRecoverySnapshots(scope);
 }
 
 export function recoverySnapshotIdentityFromSearch(search: string): RecoverySnapshotIdentity | null {
@@ -263,22 +282,24 @@ export function recoverySnapshotIdentityFromSearch(search: string): RecoverySnap
 
 export async function readRecoverySnapshot(
   identity?: RecoverySnapshotIdentity | null,
+  scope: RecoveryScope = 'local',
 ): Promise<RecoverySnapshot | null> {
-  const snapshots = await readAllRecoverySnapshots();
+  const snapshots = await readAllRecoverySnapshots(scope);
   if (!identity) return snapshots[0] ?? null;
 
   const key = snapshotKey(identity);
   return snapshots.find((snapshot) => snapshotKey(snapshot) === key) ?? null;
 }
 
-export async function saveRecoverySnapshot(snapshot: RecoverySnapshot): Promise<void> {
+export async function saveRecoverySnapshot(snapshot: RecoverySnapshot, scope: RecoveryScope = 'local'): Promise<void> {
   if (typeof window === 'undefined') return;
+  if (scope === null) throw new Error('The recovery scope has not been verified.');
 
-  const key = snapshotKey(snapshot);
+  const key = snapshotKey(snapshot, scope);
   if (!canUseIndexedDb()) {
-    const next = readFallbackSnapshots().filter((stored) => stored.key !== key);
+    const next = readFallbackSnapshots(scope).filter((stored) => stored.key !== key);
     next.push({ ...snapshot, key, bufferBase64: encodeArrayBuffer(snapshot.buffer) });
-    writeFallbackSnapshots(next);
+    writeFallbackSnapshots(next, scope);
     return;
   }
 
@@ -294,11 +315,12 @@ export async function saveRecoverySnapshot(snapshot: RecoverySnapshot): Promise<
 
 export async function clearRecoverySnapshot(
   snapshot?: RecoveryClearTarget,
+  scope: RecoveryScope = 'local',
 ): Promise<void> {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || scope === null) return;
 
-  const legacy = readLegacyFallbackSnapshot();
-  if (!snapshot || (readLegacySnapshotKey() === snapshotKey(snapshot) && legacy && matchesRecoverySnapshot(legacy, snapshot))) {
+  const legacy = scope === 'local' ? readLegacyFallbackSnapshot() : null;
+  if (scope === 'local' && (!snapshot || (readLegacySnapshotKey() === snapshotKey(snapshot) && legacy && matchesRecoverySnapshot(legacy, snapshot)))) {
     try {
       window.localStorage.removeItem(LEGACY_FALLBACK_STORAGE_KEY);
     } catch {
@@ -308,17 +330,17 @@ export async function clearRecoverySnapshot(
 
   if (!canUseIndexedDb()) {
     if (!snapshot) {
-      window.localStorage.removeItem(FALLBACK_STORAGE_KEY);
+      window.localStorage.removeItem(fallbackStorageKey(scope));
       return;
     }
 
-    const key = snapshotKey(snapshot);
-    writeFallbackSnapshots(readFallbackSnapshots().filter((stored) => {
+    const key = snapshotKey(snapshot, scope);
+    writeFallbackSnapshots(readFallbackSnapshots(scope).filter((stored) => {
       if (stored.key !== key) return true;
       try {
         return !matchesRecoverySnapshot({ ...stored, buffer: decodeArrayBuffer(stored.bufferBase64) }, snapshot);
       } catch { return false; }
-    }));
+    }), scope);
     return;
   }
 
@@ -327,15 +349,75 @@ export async function clearRecoverySnapshot(
     const transaction = database.transaction(STORE_NAME, 'readwrite');
     const complete = transactionComplete(transaction);
     const store = transaction.objectStore(STORE_NAME);
-    if (snapshot && (snapshot.savedAt !== undefined || snapshot.buffer)) {
+    const key = snapshot && snapshotKey(snapshot, scope);
+    if (snapshot && key && (snapshot.savedAt !== undefined || snapshot.buffer)) {
       // Compare and delete in the same transaction. An old completion must
       // not remove a newer checkpoint made by this editor or another tab.
-      const read = store.get(snapshotKey(snapshot));
+      const read = store.get(key);
       read.onsuccess = () => {
-        if (read.result && matchesRecoverySnapshot(read.result, snapshot)) store.delete(snapshotKey(snapshot));
+        if (read.result && matchesRecoverySnapshot(read.result, snapshot)) store.delete(key);
       };
-    } else if (snapshot) store.delete(snapshotKey(snapshot));
-    else store.clear();
+    } else if (key) store.delete(key);
+    else store.delete(recoveryKeyRange(scope));
+    await complete;
+  } finally {
+    database.close();
+  }
+}
+
+function transferredDraft<T extends RecoverySnapshotIdentity & { key: string }>(
+  draft: T,
+  scope: VerifiedRecoveryScope,
+  usedKeys: Set<IDBValidKey>,
+): T {
+  let moved = { ...draft, key: snapshotKey(draft, scope) };
+  for (let suffix = 1; usedKeys.has(moved.key); suffix += 1) {
+    // A same-name sample or local file may contain different work.
+    const name = draft.documentName.replace(/\.docx$/i, '').slice(0, 210);
+    const copy = {
+      ...draft,
+      sourceKind: 'local-file' as const,
+      documentId: null,
+      documentName: `${name} (guest ${suffix}).docx`,
+    };
+    moved = { ...copy, key: snapshotKey(copy, scope) };
+  }
+  usedKeys.add(moved.key);
+  return moved;
+}
+
+/** Move drafts only after the session API confirms which guest was merged. */
+export async function transferGuestRecoverySnapshots(
+  from: `account:${string}`,
+  to: `account:${string}`,
+): Promise<void> {
+  if (from === to) return;
+  if (!canUseIndexedDb()) {
+    const guests = readFallbackSnapshots(from);
+    const existing = readFallbackSnapshots(to);
+    const count = Math.min(guests.length, MAX_FALLBACK_SNAPSHOTS - existing.length);
+    if (count <= 0) return;
+    const keys = new Set<IDBValidKey>(existing.map((draft) => draft.key));
+    const moved = guests.slice(0, count).map((draft) => transferredDraft(draft, to, keys));
+    window.localStorage.setItem(fallbackStorageKey(to), JSON.stringify([...existing, ...moved]));
+    writeFallbackSnapshots(guests.slice(count), from);
+    return;
+  }
+
+  const database = await openRecoveryDatabase();
+  try {
+    const transaction = database.transaction(STORE_NAME, 'readwrite');
+    const complete = transactionComplete(transaction);
+    const store = transaction.objectStore(STORE_NAME);
+    const targetKeys = store.getAllKeys(recoveryKeyRange(to));
+    const guestDrafts = store.getAll(recoveryKeyRange(from));
+    guestDrafts.onsuccess = () => {
+      const keys = new Set(targetKeys.result);
+      for (const draft of guestDrafts.result as StoredRecoverySnapshot[]) {
+        store.put(transferredDraft(draft, to, keys));
+        store.delete(draft.key);
+      }
+    };
     await complete;
   } finally {
     database.close();

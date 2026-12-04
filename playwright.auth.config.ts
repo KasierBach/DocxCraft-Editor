@@ -1,3 +1,4 @@
+import { API_ORIGIN, API_PORT, WEB_ORIGIN, WEB_PORT } from './e2e/fixtures/apiOrigin';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +20,7 @@ export default defineConfig({
     ? [['github'], ['html', { outputFolder: 'playwright-auth-report', open: 'never' }]]
     : 'list',
   use: {
-    baseURL: 'http://127.0.0.1:5136',
+    baseURL: WEB_ORIGIN,
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
@@ -27,7 +28,7 @@ export default defineConfig({
   webServer: [
     {
       command: 'npm run server',
-      url: 'http://127.0.0.1:4175/api/health',
+      url: `${API_ORIGIN}/api/health`,
       timeout: 30_000,
       env: {
         AUTH_MODE: 'claim',
@@ -37,13 +38,13 @@ export default defineConfig({
         DATA_DIR: path.join(authDataRoot, 'documents'),
         DOCUMENT_STORE: 'file',
         HOST: '127.0.0.1',
-        PORT: '4175',
+        PORT: API_PORT,
       },
       reuseExistingServer: false,
     },
     {
-      command: 'npx vite --host 127.0.0.1 --port 5136',
-      url: 'http://127.0.0.1:5136',
+      command: `npx vite --host 127.0.0.1 --port ${WEB_PORT} --strictPort`,
+      url: WEB_ORIGIN,
       timeout: 30_000,
       reuseExistingServer: false,
     },

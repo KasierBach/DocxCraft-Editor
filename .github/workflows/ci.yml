@@ -10,6 +10,11 @@ on:
       - "docs/**"
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
   schedule:
     # Nightly run on main to catch dependency drift and flaky tests.
     - cron: "30 3 * * *"
@@ -27,7 +32,7 @@ env:
 jobs:
   quality:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     env:
       # The Postgres document-store contract tests run against this instance.
       TEST_DATABASE_URL: postgres://docxcraft:docxcraft@127.0.0.1:5432/docxcraft
@@ -41,6 +46,7 @@ jobs:
           POSTGRES_DB: docxcraft
         ports:
           - 5432:5432
+          - 5434:5432
         options: >-
           --health-cmd "pg_isready -U docxcraft"
           --health-interval 5s
@@ -48,6 +54,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -66,8 +74,28 @@ jobs:
       - run: npm run typecheck
       - name: Apply database migrations
         run: npm run db:migrate
+      - name: Create and migrate the dedicated hosted test database
+        env:
+          DATABASE_URL: postgres://docxcraft:docxcraft@127.0.0.1:5434/docxcraft_test
+        run: |
+          docker exec "${{ job.services.postgres.id }}" createdb -U docxcraft docxcraft_test
+          npm run db:migrate
+      - name: Restore Postgres and verify DOCX history
+        env:
+          TEST_DATABASE_URL: postgres://docxcraft:docxcraft@127.0.0.1:5434/docxcraft_test
+        run: |
+          for tool in pg_dump psql; do
+            printf '#!/bin/bash\nexec docker run --rm --network host -v "%s:%s" postgres:17-alpine %s "$@"\n' \
+              "$RUNNER_TEMP" "$RUNNER_TEMP" "$tool" > "$RUNNER_TEMP/$tool"
+            chmod +x "$RUNNER_TEMP/$tool"
+          done
+          TMPDIR="$RUNNER_TEMP" PG_DUMP_BIN="$RUNNER_TEMP/pg_dump" PSQL_BIN="$RUNNER_TEMP/psql" \
+            node --import tsx scripts/verify-restore-drill.ts
       - run: npm run test:coverage
       - run: npm run test:e2e
+      - run: npm run test:e2e:hosted
+        env:
+          TEST_DATABASE_URL: postgres://docxcraft:docxcraft@127.0.0.1:5434/docxcraft_test
       - run: npm run build
       - run: npm run check:bundle
 
@@ -93,5 +121,6 @@ jobs:
           path: |
             test-results/
             playwright-report/
+            playwright-hosted-report/
           if-no-files-found: ignore
           retention-days: 7

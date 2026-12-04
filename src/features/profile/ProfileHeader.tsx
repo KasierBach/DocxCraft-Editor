@@ -6,6 +6,7 @@ import { listProviders } from '../../lib/accountApi';
 import { readAuthSession, type SavedDocumentSummary } from '../../lib/documentApi';
 import { formatBytes, formatRelativeTime } from '../../lib/format';
 import { listRecoverySnapshots } from '../../lib/recoveryStore';
+import { getWorkspaceUsage } from '../../lib/workspaceApi';
 import { useAuthGate } from '../auth/AuthGateContext';
 
 type ProfileHeaderProps = {
@@ -38,16 +39,23 @@ function newestUpdate(documents: SavedDocumentSummary[]) {
 /** Identity block and the workspace stat strip at the top of the profile page. */
 export function ProfileHeader({ documents }: ProfileHeaderProps) {
   const { t, language } = useTranslation();
-  const { providers } = useAuthGate();
+  const { providers, recoveryScope = 'local' } = useAuthGate();
   const [avatarFailed, setAvatarFailed] = useState(false);
   const sessionQuery = useQuery({ queryKey: ['session'], queryFn: readAuthSession });
   const recoveryQuery = useQuery({
-    queryKey: ['account', 'recovery'],
-    queryFn: listRecoverySnapshots,
+    queryKey: ['account', 'recovery', recoveryScope],
+    queryFn: () => listRecoverySnapshots(recoveryScope),
   });
   const providersQuery = useQuery({ queryKey: ['account', 'providers'], queryFn: listProviders });
 
   const user = sessionQuery.data?.user;
+  const isHosted = Boolean(user || recoveryScope?.startsWith('account:'));
+  const usageQuery = useQuery({
+    queryKey: ['workspace', 'usage'], queryFn: getWorkspaceUsage, enabled: isHosted,
+  });
+  const storedBytes = isHosted
+    ? usageQuery.data?.bytes
+    : documents.reduce((sum, document) => sum + document.sizeInBytes, 0);
   const lastEdited = newestUpdate(documents);
   const joinedAt = user?.createdAt ? formatRelativeTime(user.createdAt, language) : null;
   const linkedProviderIds = new Set((providersQuery.data ?? []).map((provider) => provider.id));
@@ -115,7 +123,7 @@ export function ProfileHeader({ documents }: ProfileHeaderProps) {
         <div className="profile-stat">
           <dt className="profile-stat__label">{t('profile.statStored')}</dt>
           <dd className="profile-stat__value">
-            {formatBytes(documents.reduce((sum, document) => sum + document.sizeInBytes, 0))}
+            {storedBytes === undefined ? '—' : formatBytes(storedBytes)}
           </dd>
         </div>
         <div className="profile-stat">

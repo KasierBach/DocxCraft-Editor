@@ -57,6 +57,7 @@ model Session {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   userAgent String?  @map("user_agent")
   ip        String?
+  recoveryGuestId String? @map("recovery_guest_id") @db.Uuid
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -109,6 +110,16 @@ model DocumentVersion {
 
   @@index([documentId, createdAt(sort: Desc)])
   @@map("document_versions")
+}
+
+model BlobCleanup {
+  key           String   @id
+  prefix        Boolean  @default(false)
+  attempts      Int      @default(0)
+  nextAttemptAt DateTime @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+
+  @@index([nextAttemptAt, key])
+  @@map("blob_cleanup")
 }
 
 model AuditEvent {

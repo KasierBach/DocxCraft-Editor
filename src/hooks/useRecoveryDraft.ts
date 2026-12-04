@@ -3,8 +3,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   clearRecoverySnapshot,
   recoverySnapshotIdentityFromSearch,
+  sameRecoverySlot,
   readRecoverySnapshot,
   saveRecoverySnapshot,
+  type RecoveryScope,
   type RecoverySnapshot,
   type RecoverySnapshotIdentity,
   type RecoverySourceKind,
@@ -17,8 +19,12 @@ type UseRecoveryDraftOptions = {
   activeParaId: string | null;
   isDirty: boolean;
   getBuffer: () => Promise<ArrayBuffer | null>;
+  scope?: RecoveryScope;
+  restoredDraft?: RecoverySnapshot;
   autosaveDelayMs?: number;
 };
+
+export type RecoveryCheckpointResult = 'saved' | 'retry' | 'failed';
 
 export function useRecoveryDraft({
   sourceKind,
@@ -27,6 +33,8 @@ export function useRecoveryDraft({
   activeParaId,
   isDirty,
   getBuffer,
+  scope = 'local',
+  restoredDraft,
   autosaveDelayMs = 10000,
 }: UseRecoveryDraftOptions) {
   const [recoverySnapshot, setRecoverySnapshot] = useState<RecoverySnapshot | null>(null);
@@ -43,13 +51,13 @@ export function useRecoveryDraft({
     // Export may still be pending when a different editor takes over. Never
     // attach the new editor's bytes to the old identity, including on unmount.
     saveEpochRef.current += 1;
-  }, [sourceKind, documentId, documentName]);
+  }, [sourceKind, documentId, documentName, scope, restoredDraft]);
 
   const refreshRecovery = useCallback(async () => {
-    const snapshot = await readRecoverySnapshot(recoveryTargetRef.current);
+    const snapshot = await readRecoverySnapshot(recoveryTargetRef.current, scope);
     setRecoverySnapshot(snapshot);
     return snapshot;
-  }, []);
+  }, [scope]);
 
   useEffect(() => {
     void refreshRecovery().catch(() => undefined);
@@ -63,9 +71,7 @@ export function useRecoveryDraft({
     // An export that has not started writing is invalidated by the epoch.
     // Already-started writes must settle, but only for the discarded document.
     await Promise.allSettled([...pendingWritesRef.current]
-      .filter(([snapshot]) => target.documentId
-        ? snapshot.documentId === target.documentId
-        : !snapshot.documentId && snapshot.sourceKind === target.sourceKind && snapshot.documentName === target.documentName)
+      .filter(([snapshot]) => sameRecoverySlot(snapshot, target))
       .map(([, write]) => write));
 
     if (discardEpoch !== saveEpochRef.current) {
@@ -73,10 +79,10 @@ export function useRecoveryDraft({
     }
 
     setRecoverySnapshot(null);
-    await clearRecoverySnapshot(target)
+    await clearRecoverySnapshot(target, scope)
       .then(refreshRecovery)
       .catch(() => undefined);
-  }, [documentId, documentName, recoverySnapshot, refreshRecovery, sourceKind]);
+  }, [documentId, documentName, recoverySnapshot, refreshRecovery, scope, sourceKind]);
 
   const saveRecovery = useCallback(async (epoch: number) => {
     const buffer = await getBuffer();
@@ -93,7 +99,7 @@ export function useRecoveryDraft({
       buffer,
     };
 
-    const write = saveRecoverySnapshot(snapshot);
+    const write = saveRecoverySnapshot(snapshot, scope);
     pendingWritesRef.current.set(snapshot, write);
     try {
       await write;
@@ -101,11 +107,15 @@ export function useRecoveryDraft({
       pendingWritesRef.current.delete(snapshot);
     }
 
+    if (restoredDraft && !sameRecoverySlot(restoredDraft, snapshot)) {
+      await clearRecoverySnapshot(restoredDraft, scope).catch(() => undefined);
+    }
+
     if (epoch !== saveEpochRef.current) return null;
 
     setRecoverySnapshot(snapshot);
     return snapshot;
-  }, [activeParaId, documentId, documentName, getBuffer, sourceKind]);
+  }, [activeParaId, documentId, documentName, getBuffer, restoredDraft, scope, sourceKind]);
 
   const saveRecoverySafely = useCallback(() => {
     if (saveRecoveryTaskRef.current && saveRecoveryTaskEpochRef.current === saveEpochRef.current) {
@@ -121,6 +131,19 @@ export function useRecoveryDraft({
     saveRecoveryTaskEpochRef.current = saveEpochRef.current;
     return task;
   }, [saveRecovery]);
+
+  const checkpointRecovery = useCallback(async (): Promise<RecoveryCheckpointResult> => {
+    const epoch = saveEpochRef.current;
+    // An older export may have captured the document before the latest edit.
+    if (saveRecoveryTaskEpochRef.current === epoch) {
+      await saveRecoveryTaskRef.current;
+    }
+    if (epoch !== saveEpochRef.current) return 'retry';
+
+    const snapshot = await saveRecoverySafely();
+    if (epoch !== saveEpochRef.current) return 'retry';
+    return snapshot ? 'saved' : 'failed';
+  }, [saveRecoverySafely]);
 
   useEffect(() => {
     if (!isDirty) return;
@@ -153,5 +176,6 @@ export function useRecoveryDraft({
   return {
     recoverySnapshot,
     discardRecovery,
+    checkpointRecovery,
   };
 }

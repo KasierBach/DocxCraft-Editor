@@ -6,6 +6,7 @@ import {
   recoverySnapshotIdentityFromSearch,
   readRecoverySnapshot,
   saveRecoverySnapshot,
+  transferGuestRecoverySnapshots,
   type RecoverySnapshot,
 } from '../recoveryStore';
 
@@ -41,6 +42,32 @@ describe('recoveryStore', () => {
     vi.unstubAllGlobals();
     window.localStorage.clear();
     await clearRecoverySnapshot();
+  });
+
+  it('isolates fallback drafts and keeps both versions of a same-name guest draft', async () => {
+    const draft = snapshot({ sourceKind: 'sample', documentId: null, documentName: 'Sample.docx' });
+    const guest = { ...draft, buffer: new Uint8Array([11]).buffer };
+    const account = { ...draft, buffer: new Uint8Array([22]).buffer };
+    await saveRecoverySnapshot(draft);
+    await saveRecoverySnapshot(guest, 'account:guest');
+    await saveRecoverySnapshot(account, 'account:owner');
+
+    expect(await readRecoverySnapshot(draft, 'account:guest')).toEqual(guest);
+    expect(await readRecoverySnapshot(draft, 'account:owner')).toEqual(account);
+    expect(await readRecoverySnapshot(draft, 'account:other')).toBeNull();
+    expect(await listRecoverySnapshots(null)).toEqual([]);
+    await expect(saveRecoverySnapshot(guest, null)).rejects.toThrow('not been verified');
+    await transferGuestRecoverySnapshots('account:guest', 'account:owner');
+    await transferGuestRecoverySnapshots('account:guest', 'account:owner');
+
+    expect(await listRecoverySnapshots('account:guest')).toEqual([]);
+    expect(await readRecoverySnapshot(draft, 'account:owner')).toEqual(account);
+    expect(await listRecoverySnapshots('account:owner')).toEqual(expect.arrayContaining([
+      { ...guest, sourceKind: 'local-file', documentName: 'Sample (guest 1).docx' },
+    ]));
+    expect(await listRecoverySnapshots('account:owner')).toHaveLength(2);
+    await clearRecoverySnapshot(undefined, 'account:owner');
+    expect(await listRecoverySnapshots()).toEqual([draft]);
   });
 
   it('round-trips a recovery snapshot', async () => {

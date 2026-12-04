@@ -8,6 +8,7 @@ export const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export type SessionUser = {
   id: string;
   email: string | null;
+  emailVerified: boolean;
   name: string | null;
   avatarUrl: string | null;
   isAnonymous: boolean;
@@ -17,6 +18,7 @@ export type SessionUser = {
 export type ResolvedSession = {
   expiresAt: Date;
   user: SessionUser;
+  recoveryGuestId?: string;
 };
 
 /** Sessions store only a hash of the token, so a leaked database cannot mint cookies. */
@@ -50,7 +52,7 @@ export class SessionService {
 
   async createForUser(
     userId: string,
-    context: { userAgent?: string | null; ip?: string | null } = {},
+    context: { userAgent?: string | null; ip?: string | null; recoveryGuestId?: string } = {},
   ) {
     const token = createToken();
     const expiresAt = new Date(Date.now() + this.ttlMs);
@@ -62,6 +64,7 @@ export class SessionService {
         expiresAt,
         userAgent: context.userAgent ?? null,
         ip: context.ip ?? null,
+        recoveryGuestId: context.recoveryGuestId ?? null,
       },
     });
 
@@ -82,9 +85,11 @@ export class SessionService {
 
     return {
       expiresAt: session.expiresAt,
+      ...(session.recoveryGuestId ? { recoveryGuestId: session.recoveryGuestId } : {}),
       user: {
         id: session.user.id,
         email: session.user.email,
+        emailVerified: session.user.emailVerified,
         name: session.user.name,
         avatarUrl: session.user.avatarUrl,
         isAnonymous: session.user.isAnonymous,

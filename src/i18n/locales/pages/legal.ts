@@ -34,7 +34,7 @@ export const legalEn = {
     },
     sharingDeletion: {
       title: 'Sharing and deletion',
-      body: 'Your documents are never shared with, sold to, or sent to any third party. Deleting a document removes it and its version history; where accounts are enabled you can also export or delete your whole account from Settings. Contact the operator of this instance for anything else.',
+      body: 'Sharing a document grants access to the people and roles you choose. Sending an AI request shares the prompt, recent chat, document name, and any available selected text and current paragraph with the configured provider. Documents moved to Trash can be recovered until they are permanently deleted. Where accounts are enabled, you can export your data or delete your account from Settings.',
     },
     operatorResponsibility: {
       title: 'Your responsibility as the operator',
@@ -56,7 +56,7 @@ export const legalEn = {
     },
     documents: {
       title: 'Your documents',
-      body: 'You retain all rights to the documents you store here. The software makes no claim of ownership and uses no document content for any purpose beyond saving, versioning, and serving it back to you.',
+      body: 'You retain all rights to the documents you store here. The app processes document content to edit, save, version, and share it as you direct. If you send an AI request, the configured provider processes the context described in the Privacy Policy.',
     },
     acceptableUse: {
       title: 'Acceptable use',
@@ -108,7 +108,7 @@ export const legalVi: LegalMessages = {
     },
     sharingDeletion: {
       title: 'Chia sẻ và xóa',
-      body: 'Tài liệu của bạn không bao giờ được chia sẻ, bán hoặc gửi cho bất kỳ bên thứ ba nào. Xóa một tài liệu sẽ xóa cả tài liệu và lịch sử phiên bản; khi bật tài khoản, bạn cũng có thể xuất hoặc xóa toàn bộ tài khoản trong phần Cài đặt. Hãy liên hệ người vận hành phiên bản này cho mọi vấn đề khác.',
+      body: 'Chia sẻ tài liệu cấp quyền truy cập cho những người và vai trò bạn chọn. Khi gửi yêu cầu AI, nhà cung cấp được cấu hình cho không gian làm việc nhận yêu cầu, hội thoại gần đây, tên tài liệu cùng văn bản được chọn và đoạn văn hiện tại nếu có. Có thể khôi phục tài liệu trong Thùng rác cho đến khi xóa vĩnh viễn. Khi bật tài khoản, bạn có thể xuất dữ liệu hoặc xóa tài khoản trong phần Cài đặt.',
     },
     operatorResponsibility: {
       title: 'Trách nhiệm của bạn với tư cách người vận hành',
@@ -130,7 +130,7 @@ export const legalVi: LegalMessages = {
     },
     documents: {
       title: 'Tài liệu của bạn',
-      body: 'Bạn giữ mọi quyền đối với các tài liệu bạn lưu tại đây. Phần mềm không đưa ra bất kỳ tuyên bố sở hữu nào và không sử dụng nội dung tài liệu cho bất kỳ mục đích nào ngoài việc lưu, tạo phiên bản và trả lại cho bạn.',
+      body: 'Bạn giữ mọi quyền đối với tài liệu lưu tại đây. Ứng dụng xử lý nội dung để chỉnh sửa, lưu, tạo phiên bản và chia sẻ theo yêu cầu của bạn. Nếu gửi yêu cầu AI, nhà cung cấp đã cấu hình sẽ xử lý phần ngữ cảnh mô tả trong Chính sách quyền riêng tư.',
     },
     acceptableUse: {
       title: 'Sử dụng được phép',

@@ -26,10 +26,12 @@
 
 .app-toast--success {
   background: var(--nb-green);
+  color: var(--nb-accent-contrast);
 }
 
 .app-toast--info {
   background: var(--nb-blue);
+  color: var(--nb-accent-contrast);
 }
 
 .app-toast--error {
@@ -51,6 +53,7 @@
   padding: 0;
   border: var(--nb-border) solid var(--nb-black);
   background: var(--nb-white);
+  color: var(--nb-black);
   box-shadow: 2px 2px 0px var(--nb-black);
   cursor: pointer;
   font-size: 0.95rem;

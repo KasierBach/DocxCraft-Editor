@@ -1,3 +1,4 @@
+import { API_ORIGIN, API_PORT, WEB_ORIGIN, WEB_PORT } from './e2e/fixtures/apiOrigin';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,8 @@ process.once('exit', () => rmSync(dataRoot, { recursive: true, force: true }));
 
 export default defineConfig({
   testDir: './e2e',
-  testIgnore: ['**/auth.passphrase.spec.ts'],
+  // Hosted scenarios require their own authenticated API and local AI provider.
+  testIgnore: ['**/auth.passphrase.spec.ts', '**/auth.hosted.spec.ts', '**/ai-workflow.spec.ts'],
   timeout: 30_000,
   expect: { timeout: 10_000 },
   // The editor and its local API share one browser-sized fixture. Running all
@@ -25,7 +27,7 @@ export default defineConfig({
     ? [['github'], ['html', { outputFolder: 'playwright-report', open: 'never' }]]
     : 'list',
   use: {
-    baseURL: 'http://127.0.0.1:5136',
+    baseURL: WEB_ORIGIN,
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
@@ -33,7 +35,7 @@ export default defineConfig({
   webServer: [
     {
       command: 'npm run server',
-      url: 'http://127.0.0.1:4175/api/health',
+      url: `${API_ORIGIN}/api/health`,
       timeout: 30_000,
       // Tests exercise the app directly, so the API must never require auth.
       // Starting our own server also prevents silently reusing a claim-mode
@@ -47,13 +49,13 @@ export default defineConfig({
         AUTH_STATE_FILE: path.join(dataRoot, 'auth.json'),
         AI_ENABLED: 'false',
         HOST: '127.0.0.1',
-        PORT: '4175',
+        PORT: API_PORT,
       },
       reuseExistingServer: false,
     },
     {
-      command: 'npm run dev:web -- --host 127.0.0.1',
-      url: 'http://127.0.0.1:5136',
+      command: `npm run dev:web -- --host 127.0.0.1 --port ${WEB_PORT} --strictPort`,
+      url: WEB_ORIGIN,
       timeout: 30_000,
       reuseExistingServer: false,
     },

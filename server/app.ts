@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { Resolver } from 'node:dns/promises';
 import type { LookupAddress } from 'node:dns';
 import type { IncomingMessage } from 'node:http';
@@ -13,6 +13,8 @@ import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import { z } from 'zod';
 
+import { resolveSitePage, SITE_PAGES, SITE_PATHS, type SitePage } from '../shared/sitePages.ts';
+import { escapeMarkup, renderSiteMarkup } from './siteMarkup.ts';
 import { DocumentConflictError, DocumentNotFoundError } from './documentStore.ts';
 import { createDuplicateName } from './documentNaming.ts';
 import { extractDocxText } from './docxText.ts';
@@ -364,14 +366,16 @@ const DEFAULT_STATIC_DIR = path.join(
   'dist',
 );
 
-const PUBLIC_SEO_PATHS = ['/', '/docs', '/changelog', '/privacy', '/terms'] as const;
+const PUBLIC_SEO_PATHS = (Object.keys(SITE_PAGES) as SitePage[])
+  .filter((key) => SITE_PAGES[key].indexable)
+  .map((key) => SITE_PATHS[key]);
 
 function publicOrigin(request: FastifyRequest, configuredOrigin?: string) {
   return (configuredOrigin ?? `${request.protocol}://${request.host}`).replace(/\/+$/, '');
 }
 
 function renderSitemap(origin: string) {
-  const urls = PUBLIC_SEO_PATHS.map((pathName) => `<url><loc>${origin}${pathName}</loc></url>`).join('');
+  const urls = PUBLIC_SEO_PATHS.map((pathName) => `<url><loc>${escapeMarkup(origin + pathName)}</loc></url>`).join('');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>\n`;
 }
 
@@ -390,6 +394,7 @@ export function buildDocumentApiApp({
   ai,
   errorTrackingUrl,
   quotas,
+  trustedProxyIps,
 }: {
   store: DocumentStorePort;
   logger?: boolean | Record<string, unknown>;
@@ -405,6 +410,7 @@ export function buildDocumentApiApp({
   workspace?: WorkspaceService;
   ai?: AiGatewayConfig;
   errorTrackingUrl?: string;
+  trustedProxyIps?: string[];
   /** Per-owner limits; only enforced when accounts are enabled. */
   quotas?: { maxDocuments: number; maxStorageBytes: number };
 }): FastifyInstance {
@@ -421,7 +427,25 @@ export function buildDocumentApiApp({
   const app = Fastify({
     bodyLimit: MAX_DOCUMENT_BYTES,
     logger,
+    trustProxy: trustedProxyIps?.length ? trustedProxyIps : false,
   });
+
+  let blobCleanup: Promise<void> | undefined;
+  const flushBlobCleanup = () => {
+    blobCleanup ??= store.cleanupPendingBlobs?.().finally(() => { blobCleanup = undefined; });
+    return blobCleanup;
+  };
+  if (store.cleanupPendingBlobs) {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    app.addHook('onReady', async () => {
+      void flushBlobCleanup();
+      timer = setInterval(() => void flushBlobCleanup(), 30_000).unref();
+    });
+    app.addHook('onClose', async () => {
+      clearInterval(timer);
+      await blobCleanup;
+    });
+  }
 
   const resolvedStaticDir =
     staticDir === ''
@@ -434,7 +458,7 @@ export function buildDocumentApiApp({
       .type('text/plain')
       .header('cache-control', 'public, max-age=300')
       .send(
-        `# Public reference pages are indexable; app surfaces are not.\nUser-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /app\nDisallow: /documents\nDisallow: /settings\nDisallow: /login\nDisallow: /setup\nSitemap: ${origin}/sitemap.xml\n`,
+        `# Public reference pages are indexable; app surfaces opt out through noindex.\nUser-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${origin}/sitemap.xml\n`,
       );
   });
 
@@ -448,11 +472,14 @@ export function buildDocumentApiApp({
 
   if (resolvedStaticDir) {
     const hashedAssetsDirectory = path.join(resolvedStaticDir, 'assets');
+    const indexPath = path.join(resolvedStaticDir, 'index.html');
+    const html = existsSync(indexPath) ? readFileSync(indexPath, 'utf8') : null;
 
     app.register(fastifyStatic, {
       root: resolvedStaticDir,
       prefix: '/',
       wildcard: false,
+      globIgnore: ['index.html'],
       maxAge: '30d',
       immutable: true,
       setHeaders: (res, pathName) => {
@@ -482,7 +509,17 @@ export function buildDocumentApiApp({
         return;
       }
 
-      void reply.sendFile('index.html');
+      const pathname = request.url.split('?')[0];
+      if (pathname === '/index.html') return reply.redirect('/', 308);
+      if (!html || (request.method !== 'GET' && request.method !== 'HEAD')) {
+        return reply.code(404).send({ message: 'Route not found.' });
+      }
+      const page = resolveSitePage(pathname);
+      return reply
+        .code(page ? 200 : 404)
+        .type('text/html')
+        .header('cache-control', 'no-cache')
+        .send(renderSiteMarkup(html, publicOrigin(request, accounts?.baseUrl), page));
     });
   } else {
     app.setNotFoundHandler((_request, reply) => {
@@ -633,7 +670,7 @@ export function buildDocumentApiApp({
 
     if (accounts) {
       registerAccountRoutes(scope, accounts);
-      registerAccountDataRoutes(scope, accounts);
+      registerAccountDataRoutes(scope, accounts, flushBlobCleanup);
       registerAccountProfileRoutes(scope, accounts);
       if (workspace) {
         registerWorkspaceRoutes(scope, {
@@ -672,16 +709,11 @@ export function buildDocumentApiApp({
     }
 
     const contentType = reply.getHeader('content-type');
-    if (request.method === 'GET' && typeof contentType === 'string' && contentType.includes('text/html')) {
-      const pathName = request.url.split('?')[0] || '/';
-      reply.header('link', `<${publicOrigin(request, accounts?.baseUrl)}${pathName}>; rel="canonical"`);
-      if (
-        pathName === '/app' ||
-        pathName.startsWith('/documents') ||
-        pathName.startsWith('/settings') ||
-        pathName === '/login' ||
-        pathName === '/setup'
-      ) {
+    if (typeof contentType === 'string' && contentType.includes('text/html')) {
+      const page = resolveSitePage(request.url.split('?')[0]);
+      if (page && SITE_PAGES[page].indexable) {
+        reply.header('link', `<${publicOrigin(request, accounts?.baseUrl)}${SITE_PATHS[page]}>; rel="canonical"`);
+      } else {
         reply.header('x-robots-tag', 'noindex, nofollow');
       }
     }
@@ -799,20 +831,25 @@ function registerDocumentRoutes(
       return null;
     }
 
+    const shareEmail = !session.user.isAnonymous && session.user.emailVerified ? session.user.email : null;
     const scopedStore =
-      mode === 'read' && session.user.email && store.forAccess
-        ? store.forAccess(session.user.id, session.user.email)
-        : mode === 'editor' && session.user.email && store.forEditor
-          ? store.forEditor(session.user.id, session.user.email)
+      mode === 'read' && shareEmail && store.forAccess
+        ? store.forAccess(session.user.id, shareEmail)
+        : mode === 'editor' && shareEmail && store.forEditor
+          ? store.forEditor(session.user.id, shareEmail)
           : store.forOwner(session.user.id);
     return { store: scopedStore, userId: session.user.id };
   };
 
-  const assertWithinQuota = (
+  const assertWithinQuota = async (
     scoped: DocumentStorePort,
     extraBytes: number,
     options: { countLimit: boolean; replacingDocumentId?: string },
-  ) => checkQuota(scoped, quotas, extraBytes, options);
+  ) => {
+    if (scoped.enforcesQuotaOnWrite) return quotas;
+    await checkQuota(scoped, quotas, extraBytes, options);
+    return undefined;
+  };
 
   app.get('/api/documents', async (request, reply) => {
     const scope = await resolveScope(request, reply);
@@ -840,10 +877,11 @@ function registerDocumentRoutes(
     const scope = await resolveScope(request, reply, 'owner');
     if (!scope) return reply;
     const buffer = await readDocumentBuffer(request.body);
-    await assertWithinQuota(scope.store, buffer.byteLength, { countLimit: true });
+    const limits = await assertWithinQuota(scope.store, buffer.byteLength, { countLimit: true });
     const document = await scope.store.saveNewDocument({
       name: readDocumentName(request.headers as Record<string, unknown>),
       buffer,
+      ...(limits && { quotas: limits }),
     });
     await accounts?.audit?.record({
       action: 'document.create',
@@ -866,8 +904,8 @@ function registerDocumentRoutes(
     try {
       const { buffer, url: resolvedUrl } = await fetchImportedDocument(url);
       const validated = await readDocumentBuffer(buffer);
-      await assertWithinQuota(scope.store, validated.byteLength, { countLimit: true });
-      const document = await scope.store.saveNewDocument({ name: importedDocumentName(resolvedUrl), buffer: validated });
+      const limits = await assertWithinQuota(scope.store, validated.byteLength, { countLimit: true });
+      const document = await scope.store.saveNewDocument({ name: importedDocumentName(resolvedUrl), buffer: validated, ...(limits && { quotas: limits }) });
       await accounts?.audit?.record({ action: 'document.create', actorUserId: scope.userId, documentId: document.id, ip: request.ip });
       return reply.code(201).send(document);
     } finally {
@@ -880,11 +918,12 @@ function registerDocumentRoutes(
     if (!scope) return reply;
     const { documentId } = parseWithSchema(documentIdParamsSchema, request.params);
     const buffer = await readDocumentBuffer(request.body);
-    await assertWithinQuota(scope.store, buffer.byteLength, { countLimit: false, replacingDocumentId: documentId });
+    const limits = await assertWithinQuota(scope.store, buffer.byteLength, { countLimit: false, replacingDocumentId: documentId });
     const document = await scope.store.updateDocument(documentId, {
       name: readDocumentName(request.headers as Record<string, unknown>),
       buffer,
       expectedRevision: readExpectedRevision(request.headers as Record<string, unknown>),
+      ...(limits && { quotas: limits }),
     });
     await accounts?.audit?.record({
       action: 'document.update',
@@ -965,11 +1004,12 @@ function registerDocumentRoutes(
     if (!scope) return reply;
     const { documentId } = parseWithSchema(documentIdParamsSchema, request.params);
     const source = await scope.store.readDocumentRecord(documentId);
-    await assertWithinQuota(scope.store, source.buffer.byteLength, { countLimit: true });
+    const limits = await assertWithinQuota(scope.store, source.buffer.byteLength, { countLimit: true });
     // Save the checked snapshot rather than reading a possibly changed source again.
     const document = await scope.store.saveNewDocument({
       name: createDuplicateName(source.metadata.name),
       buffer: source.buffer,
+      ...(limits && { quotas: limits }),
     });
     await accounts?.audit?.record({
       action: 'document.duplicate',

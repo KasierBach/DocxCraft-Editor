@@ -76,7 +76,15 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
         audit: new AuditService({ prisma }),
       },
       workspace: new WorkspaceService({ prisma }),
-      ai: { enabled: true, apiKey: 'test-key', provider: 'test', baseUrl: 'https://ai.example/v1', model: 'test-model', maxRequestsPerHour: 10 },
+      ai: {
+        enabled: true, provider: 'test', baseUrl: 'https://ai.example/v1', model: 'test-model', maxRequestsPerHour: 10,
+        providers: [
+          { id: 'test', baseUrl: 'https://ai.example/v1', apiKey: 'test-key', models: ['test-model', 'safe-model'] },
+          ...AI_CATALOG_CASES.map(({ provider, model, settingsBaseUrl }) => ({
+            id: provider, baseUrl: settingsBaseUrl, apiKey: provider + '-key', models: [model],
+          })),
+        ],
+      },
     });
     await app.ready();
   });
@@ -148,7 +156,7 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     expect((await app.inject({ method: 'PATCH', url: '/api/ai/settings', headers: { cookie }, payload: { model: 'test-model', enabled: true } })).statusCode).toBe(200);
     const settings = await app.inject({ method: 'GET', url: '/api/ai/settings', headers: { cookie } });
     const settingsBody = settings.json() as { providers: Array<{ id: string; capabilities: string[] }> };
-    expect(settingsBody.providers.map((entry) => entry.id)).toEqual(expect.arrayContaining(['anthropic', 'gemini', 'groq', 'ollama']));
+    expect(settingsBody.providers.map((entry) => entry.id)).toEqual(['test', ...AI_CATALOG_CASES.map(({ provider }) => provider)]);
     expect(settingsBody.providers.every((entry) => entry.capabilities.includes('streaming'))).toBe(true);
     expect(settingsBody.providers.some((entry) => entry.capabilities.includes('tools'))).toBe(false);
 
@@ -168,7 +176,7 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
       const chat = await app.inject({ method: 'POST', url: '/api/ai/chat', headers: { cookie }, payload: { messages: [{ role: 'user', content: 'hello' }] } });
       expect(chat.statusCode).toBe(200);
       expect(chat.body).toContain('anthropic');
-      expect(anthropicFetch.mock.calls[0]?.[1]).toMatchObject({ headers: expect.objectContaining({ 'x-api-key': 'test-key', 'anthropic-version': '2023-06-01' }) });
+      expect(anthropicFetch.mock.calls[0]?.[1]).toMatchObject({ headers: expect.objectContaining({ 'x-api-key': 'anthropic-key', 'anthropic-version': '2023-06-01' }) });
     } finally {
       anthropicFetch.mockRestore();
     }
@@ -430,11 +438,8 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     expectedUrl: string;
   };
 
-  // Provider ids, catalog models, and the exact upstream endpoint each protocol
-  // must hit. 'openai-compatible' keeps the operator baseUrl because the app
-  // fixture's configured provider ('test') is off-catalog; every other id
-  // resolves to its catalog default. Gemini appends /v1beta plus the key in the
-  // URL only at call time, so its settings baseUrl is the bare host.
+  // Each provider is opted in with its own model, endpoint, and test key.
+  // Gemini appends /v1beta and its key only when making the upstream request.
   const AI_CATALOG_CASES: AiCatalogCase[] = [
     { provider: 'openai-compatible', protocol: 'openai-compatible', model: 'gpt-4o-mini', settingsBaseUrl: 'https://ai.example/v1', expectedUrl: 'https://ai.example/v1/chat/completions' },
     { provider: 'groq', protocol: 'openai-compatible', model: 'llama-3.3-70b-versatile', settingsBaseUrl: 'https://api.groq.com/openai/v1', expectedUrl: 'https://api.groq.com/openai/v1/chat/completions' },
@@ -442,7 +447,7 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     { provider: 'ollama', protocol: 'openai-compatible', model: 'llama3.2', settingsBaseUrl: 'http://127.0.0.1:11434/v1', expectedUrl: 'http://127.0.0.1:11434/v1/chat/completions' },
     { provider: 'mistral', protocol: 'openai-compatible', model: 'mistral-small-latest', settingsBaseUrl: 'https://api.mistral.ai/v1', expectedUrl: 'https://api.mistral.ai/v1/chat/completions' },
     { provider: 'anthropic', protocol: 'anthropic', model: 'claude-3-5-haiku-latest', settingsBaseUrl: 'https://api.anthropic.com/v1', expectedUrl: 'https://api.anthropic.com/v1/messages' },
-    { provider: 'gemini', protocol: 'gemini', model: 'gemini-2.0-flash', settingsBaseUrl: 'https://generativelanguage.googleapis.com', expectedUrl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse&key=test-key' },
+    { provider: 'gemini', protocol: 'gemini', model: 'gemini-2.0-flash', settingsBaseUrl: 'https://generativelanguage.googleapis.com', expectedUrl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse&key=gemini-key' },
   ];
 
   /** Fragment of the operator system prompt the gateway prepends to every chat. */
@@ -479,12 +484,13 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
       const [upstreamUrl, upstreamInit] = firstCall as [string, RequestInit];
       expect(upstreamUrl).toBe(entry.expectedUrl);
       expect(upstreamInit.method).toBe('POST');
+      expect(upstreamInit.redirect).toBe('error');
       expect(upstreamInit.signal).toBeInstanceOf(AbortSignal);
       const headers = new Headers(upstreamInit.headers);
       const upstreamBody = JSON.parse(String(upstreamInit.body)) as Record<string, unknown>;
 
       if (entry.protocol === 'anthropic') {
-        expect(headers.get('x-api-key')).toBe('test-key');
+        expect(headers.get('x-api-key')).toBe(entry.provider + '-key');
         expect(headers.get('anthropic-version')).toBe('2023-06-01');
         expect(headers.get('authorization')).toBeNull();
         expect(upstreamBody).toEqual({
@@ -498,7 +504,7 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
         // The key travels only in the URL; no credential header is sent.
         expect(headers.get('authorization')).toBeNull();
         expect(headers.get('x-api-key')).toBeNull();
-        expect(upstreamUrl).toContain('key=test-key');
+        expect(upstreamUrl).toContain('key=gemini-key');
         expect(upstreamBody).toEqual({
           contents: [
             // Characterization: gemini does not hoist the operator system
@@ -509,7 +515,7 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
           ],
         });
       } else {
-        expect(headers.get('authorization')).toBe('Bearer test-key');
+        expect(headers.get('authorization')).toBe('Bearer ' + entry.provider + '-key');
         expect(headers.get('x-api-key')).toBeNull();
         expect(upstreamBody).toEqual({
           model: entry.model,
@@ -676,26 +682,24 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     }
   });
 
-  it('characterizes unknown provider ids as a silent openai-compatible fallback (documented product gap)', async () => {
-    const { cookie } = await session();
-    const patched = await app.inject({ method: 'PATCH', url: '/api/ai/settings', headers: { cookie }, payload: { provider: 'totally-unknown-provider', model: 'whatever' } });
-    // FINDING (characterization of current behavior): PATCH accepts any 1-80
-    // character provider id — there is no catalog validation and no 4xx.
-    expect(patched.statusCode).toBe(200);
-    const settings = await app.inject({ method: 'GET', url: '/api/ai/settings', headers: { cookie } });
-    const settingsBody = settings.json() as { provider: string; baseUrl: string };
-    expect(settingsBody.provider).toBe('totally-unknown-provider');
-    // The unknown id silently routes as openai-compatible against the catalog
-    // default endpoint. If a catalog allowlist is ever intended, this test is
-    // where it would flip RED.
-    expect(settingsBody.baseUrl).toBe('https://api.openai.com/v1');
-
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('data: {"choices":[{"delta":{"content":"fallback"}}]}\n\ndata: [DONE]\n\n', { status: 200 }));
+  it('rejects providers and models outside operator configuration and blocks stale selections', async () => {
+    const { cookie, userId } = await session();
+    for (const payload of [
+      { provider: 'unconfigured-provider' },
+      { provider: 'groq', model: 'test-model' },
+    ]) {
+      const patched = await app.inject({ method: 'PATCH', url: '/api/ai/settings', headers: { cookie }, payload });
+      expect(patched.statusCode).toBe(400);
+    }
+    expect(await prisma.aiPreference.findUnique({ where: { userId } })).toBeNull();
+    await prisma.aiPreference.create({
+      data: { userId, provider: 'unconfigured-provider', model: 'old-model', baseUrl: 'https://old-provider.example/v1' },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no provider call expected'));
     try {
       const chat = await app.inject({ method: 'POST', url: '/api/ai/chat', headers: { cookie }, payload: { messages: [{ role: 'user', content: 'hello' }] } });
-      expect(chat.statusCode).toBe(200);
-      expect(chat.body).toBe('data: {"type":"text","text":"fallback"}\n\ndata: {"type":"done"}\n\n');
-      expect(String(fetchSpy.mock.calls[0]?.[0])).toBe('https://api.openai.com/v1/chat/completions');
+      expect(chat.statusCode).toBe(503);
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }
@@ -752,7 +756,7 @@ describe.skipIf(!databaseUrl)('workspace routes (integration)', () => {
     expect(patchedBody.provider).toBe('groq');
     expect(patchedBody.model).toBe('llama-3.3-70b-versatile');
     // A user-supplied baseUrl is always discarded (PATCH persists null) and the
-    // catalog default for the chosen provider is resolved instead.
+    // configured endpoint for the selected provider is resolved instead.
     expect(patchedBody.baseUrl).toBe('https://api.groq.com/openai/v1');
     expect(patchedBody.enabled).toBe(true);
 

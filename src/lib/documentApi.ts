@@ -130,11 +130,14 @@ export type AuthSession = {
   authenticated: boolean;
   user?: AuthSessionUser;
   providers?: AuthProvider[];
+  recoveryGuestId?: string;
 };
 
 export async function readAuthSession() {
-  const response = await fetch('/api/auth/session', withRequestTimeout());
-  return readJson<AuthSession>(response);
+  return dedupeRequest('auth-session', async () => {
+    const response = await fetch('/api/auth/session', withRequestTimeout({ cache: 'no-store' }));
+    return readJson<AuthSession>(response);
+  });
 }
 
 export async function loginWithPassphrase(passphrase: string) {

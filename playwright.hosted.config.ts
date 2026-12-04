@@ -1,3 +1,4 @@
+import { API_ORIGIN, API_PORT, WEB_ORIGIN, WEB_PORT } from './e2e/fixtures/apiOrigin';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +29,7 @@ export default defineConfig({
     ? [['github'], ['html', { outputFolder: 'playwright-hosted-report', open: 'never' }]]
     : 'list',
   use: {
-    baseURL: 'http://127.0.0.1:5136',
+    baseURL: WEB_ORIGIN,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
@@ -36,23 +37,21 @@ export default defineConfig({
   webServer: [
     {
       command: 'npx tsx e2e/fixtures/hosted-server.ts',
-      url: 'http://127.0.0.1:4175/api/health',
+      url: `${API_ORIGIN}/api/health`,
       timeout: 45_000,
       env: {
         TEST_DATABASE_URL: databaseUrl,
         HOST: '127.0.0.1',
-        PORT: '4175',
+        PORT: API_PORT,
         AI_ENABLED: 'true',
         AI_MAX_REQUESTS_PER_HOUR: '3',
       },
       reuseExistingServer: false,
     },
     {
-      command: 'npx vite --host 127.0.0.1 --port 5136',
-      url: 'http://127.0.0.1:5136',
-      // The hosted suite pays one cold Vite transform per worker plus multi-boot
-  // flows; 60s accommodates that without touching any existing suite budget.
-  timeout: 60_000,
+      command: `npx vite --host 127.0.0.1 --port ${WEB_PORT} --strictPort`,
+      url: WEB_ORIGIN,
+      timeout: 60_000,
       reuseExistingServer: false,
     },
   ],

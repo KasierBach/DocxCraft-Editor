@@ -299,6 +299,23 @@ describe('App handler and deep-link flows', () => {
     expect(new URLSearchParams(window.location.search).get('documentId')).toBe('doc-42');
   });
 
+  it('keeps the destination URL intact when an editor update finishes during navigation', async () => {
+    const document = { id: 'doc-42', name: 'Late.docx', buffer: new ArrayBuffer(8) };
+    let completeOpen!: (result: typeof document) => void;
+    openSavedDocument.mockReturnValue(new Promise<typeof document>((resolve) => { completeOpen = resolve; }));
+    window.history.replaceState({ idx: 1 }, '', '/app?source=saved&documentId=doc-42');
+    render(<App />);
+    await waitFor(() => expect(openSavedDocument).toHaveBeenCalledWith('doc-42'));
+
+    // The history entry changes before React finishes unmounting the editor.
+    window.history.pushState({ idx: 2 }, '', '/documents?view=trash');
+    await act(async () => { completeOpen(document); });
+
+    expect(docxEditorRenderLog.some((entry) => entry.documentBuffer === document.buffer)).toBe(true);
+    expect(window.location.pathname + window.location.search).toBe('/documents?view=trash');
+    expect(window.history.state).toEqual({ idx: 2 });
+  });
+
   it('surfaces an error toast when the deep link document cannot be opened', async () => {
     openSavedDocument.mockRejectedValue(new Error('Document not found'));
 
@@ -375,7 +392,7 @@ describe('App handler and deep-link flows', () => {
     await waitFor(() => {
       expect(toast).toHaveTextContent(/restored unsaved work for crashed draft\.docx\./i);
     });
-    expect(discardRecovery).toHaveBeenCalledTimes(1);
+    expect(discardRecovery).not.toHaveBeenCalled();
 
     const renderedBuffers = docxEditorRenderLog
       .map((entry) => entry.documentBuffer)
@@ -405,7 +422,7 @@ describe('App handler and deep-link flows', () => {
       expect(toast).toHaveTextContent(/restored unsaved work for recovered\.docx\./i);
     });
     expect(refreshVersions).toHaveBeenCalledWith('doc-7');
-    expect(discardRecovery).toHaveBeenCalledTimes(1);
+    expect(discardRecovery).not.toHaveBeenCalled();
   });
 
   it('discards the recovery snapshot from the right sidebar', async () => {

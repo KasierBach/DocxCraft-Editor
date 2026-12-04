@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 /**
@@ -7,6 +8,7 @@ import { dirname, join } from 'node:path';
  * same keys work for a filesystem now and object storage later.
  */
 export interface BlobStoragePort {
+  checkReady?(): Promise<void>;
   put(key: string, contents: Uint8Array): Promise<void>;
   get(key: string): Promise<Uint8Array>;
   delete(key: string): Promise<void>;
@@ -30,6 +32,12 @@ export function documentPrefix(documentId: string) {
   return `documents/${documentId}`;
 }
 
+/** Checks the storage directory without walking all documents or versions. */
+export async function checkStorageDirectory(rootDir: string) {
+  await mkdir(rootDir, { recursive: true });
+  await access(rootDir, constants.R_OK | constants.W_OK | constants.X_OK);
+}
+
 function isNotFound(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -45,6 +53,10 @@ export class DiskBlobStorage implements BlobStoragePort {
 
   constructor({ rootDir }: { rootDir: string }) {
     this.rootDir = rootDir;
+  }
+
+  async checkReady() {
+    await checkStorageDirectory(this.rootDir);
   }
 
   private resolve(key: string) {

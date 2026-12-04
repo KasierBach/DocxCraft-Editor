@@ -9,11 +9,11 @@ describe('useApiStatus', () => {
     vi.restoreAllMocks();
   });
 
-  it('reports a connected API when health checks succeed', async () => {
+  it('reports a connected API when document storage is ready', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
         JSON.stringify({
-          status: 'ok',
+          status: 'ready',
           apiVersion: '2026-05-25-fastify-ts',
         }),
         {
@@ -30,6 +30,18 @@ describe('useApiStatus', () => {
     });
 
     expect(result.current.status).toBe('connected');
+    expect(result.current.apiVersion).toBe('2026-05-25-fastify-ts');
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/ready', expect.any(Object));
+  });
+
+  it('distinguishes a reachable API with unavailable storage from an offline API', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(
+      { status: 'not_ready', apiVersion: '2026-05-25-fastify-ts' },
+      { status: 503 },
+    ));
+    const { result } = renderHook(() => useApiStatus());
+    await act(async () => {});
+    expect(result.current.status).toBe('unavailable');
     expect(result.current.apiVersion).toBe('2026-05-25-fastify-ts');
   });
 

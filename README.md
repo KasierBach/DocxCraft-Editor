@@ -6,7 +6,7 @@
 [![Node](https://img.shields.io/badge/node-%E2%89%A522.12-339933?logo=node.js&logoColor=white)](package.json)
 [![Docker](https://img.shields.io/badge/ghcr.io-docxcraft--editor-2496ED?logo=docker&logoColor=white)](https://github.com/KasierBach/DocxCraft-Editor/pkgs/container/docxcraft-editor)
 
-**A local-first `.docx` editor that runs in your browser — your documents never leave your machine.**
+**A browser-based `.docx` editor you can self-host or use on a hosted workspace.**
 
 ![DocxCraft Editor](.github/assets/screenshot.png)
 
@@ -14,9 +14,10 @@ Built on [`@eigenpal/docx-editor-react`](https://www.docx-editor.dev/), with a N
 
 ## Why DocxCraft?
 
-- **Your documents never leave your machine.** Edit contracts, résumés, and confidential reports without uploading them to anyone's cloud — no account, no subscription, no telemetry. It's your API, your disk.
-- **Real `.docx` files, zero lock-in.** Documents are stored as native Word files on your own disk — open them in Microsoft Word, LibreOffice, or anything else, anytime. No exports, no conversions, no proprietary database.
-- **Built so you can't lose work.** Autosave backs up unsaved edits to IndexedDB, every save creates a restorable version, and a reload after a crash offers your work back — conflicts are rejected, never silently overwritten.
+- **Edit in the browser.** Unsaved recovery drafts stay in this browser. Saving to the library stores the document on the DocxCraft server you are connected to. That can be your computer, a server you run, or a hosted workspace.
+- **Real `.docx` files.** The library stores native Word files you can download and open in Microsoft Word or LibreOffice.
+- **Optional AI.** When you send an AI request, the workspace gateway sends your prompt, recent conversation, document name, and any available selected text and current paragraph to the configured provider. The workspace's operator controls the available providers.
+- **Recovery drafts and version history.** Autosave backs up unsaved edits to IndexedDB, and each successful library save creates a restorable version. Concurrent changes are checked before a save can replace the latest version.
 - **Self-host in one command, use it anywhere.** One `docker run` on a home server, NAS, or VPS puts the full editor in your browser — desktop, tablet, or phone, with a UI built for each.
 
 ## Features
@@ -77,12 +78,12 @@ npm run server
 The Fastify server serves the built bundle from `dist/` alongside the API on one port — no separate static host needed:
 
 - `/` and static assets come from `dist/`; hashed assets are served with `cache-control: public, max-age=30d, immutable`, `index.html` with `no-cache`
-- Unknown non-API paths fall back to `index.html` (SPA deep links keep working); `/api/*` 404s stay JSON, and missing bundles return a real 404
+- Known app URLs support direct links. Unknown pages and missing bundles return HTTP 404, and `/api/*` errors remain JSON.
 - When `dist/` does not exist (API-only deployments), static serving is skipped automatically; set `staticDir: ''` in `buildDocumentApiApp` to disable it explicitly
 - Set `NODE_ENV=production` for structured JSON logs; `HOST`/`PORT` control binding (keep `127.0.0.1` unless you have read [SECURITY.md](SECURITY.md))
 - To run the frontend on a separate static host instead, deploy `dist/` and point it at the API with `CORS_ORIGIN` configured
 
-The Docker image is multi-stage (build → `node:22-slim` runtime running as a non-root user), binds to `0.0.0.0`, includes a container `HEALTHCHECK` against `/api/health`, and is published to GHCR on every `v*` tag with provenance and SBOM attestations.
+The Docker image uses a non-root `node:22-slim` runtime and checks `/api/ready` before reporting healthy. Use `/api/health` for process liveness and `/status.html` to see both signals. Release tags publish to GHCR with provenance and SBOM attestations after the CI and Caddy smoke checks pass.
 
 </details>
 
@@ -285,6 +286,8 @@ The hosted build (Postgres + OAuth accounts) needs operational pieces the self-h
   TEST_DATABASE_URL=postgres://docxcraft:docxcraft@localhost:5434/docxcraft_test npm run db:restore-drill
   ```
 
-  In production, schedule `npm run db:backup` against the Postgres service, encrypt and copy the dump off-host, and back up `/app/data` (or the configured blob store) in the same recovery window. The restore drill creates a temporary database, restores the dump, checks the public table count, then removes the temporary database.
+  For a consistent hosted backup, pause writes and background cleanup before copying PostgreSQL and the blob directory. Run `npm run db:backup -- --blob-dir /app/data/blobs --output /backups/docxcraft.sql`, then resume writes after the dump and its `.blobs` directory finish. Encrypt and store both off-host together.
+
+  Add `--drill --document-id UUID` to verify a document with at least two versions. The drill restores into a separate temporary database and blob directory, then compares the current DOCX and every version of that document byte for byte. Run the drill on a test instance or a backup copy.
 - **Migrations** — `docker compose -f deploy/docker-compose.yml up -d` runs a one-off `migrate` service (`prisma migrate deploy`) before the app starts, so the schema is applied on every deploy. It builds the repository's build stage, because the runtime image ships without the Prisma CLI.
 - **Blob storage** — the hosted build keeps `.docx` blobs in `BLOB_DIR` on the `docxcraft-data` volume. Back that volume up alongside the database, or swap in OCI Object Storage.

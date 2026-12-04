@@ -43,4 +43,23 @@ describe('resolveAppConfig', () => {
     expect(() => resolveAppConfig({ APP_BASE_URL: 'not a URL' })).toThrow(/Invalid environment configuration/);
     expect(() => resolveAppConfig({ AI_MAX_REQUESTS_PER_HOUR: '0' })).toThrow(/AI_MAX_REQUESTS_PER_HOUR/);
   });
+
+  it('accepts explicit proxy addresses and rejects blanket or hop-count trust', () => {
+    expect(resolveAppConfig({ TRUSTED_PROXY_IPS: '172.30.88.2, ::1, 192.0.2.0/24' }).trustedProxyIps)
+      .toEqual(['172.30.88.2', '::1', '192.0.2.0/24']);
+    for (const value of ['true', '1', '0.0.0.0/0', '::/0', '172.30.88.2/33']) {
+      expect(() => resolveAppConfig({ TRUSTED_PROXY_IPS: value })).toThrow(/TRUSTED_PROXY_IPS/);
+    }
+  });
+
+  it('validates per-provider endpoints, models, and unique IDs without leaking keys', () => {
+    const provider = { id: 'groq', apiKey: 'test-key', baseUrl: 'https://groq.example.test/v1', models: ['small'] };
+    expect(resolveAppConfig({ AI_ENABLED: 'true', AI_PROVIDERS: JSON.stringify([provider]) }).ai)
+      .toMatchObject({ enabled: true, providers: [provider] });
+    expect(() => resolveAppConfig({ AI_PROVIDERS: JSON.stringify([provider, provider]) })).toThrow(/AI_PROVIDERS/);
+    expect(() => resolveAppConfig({ AI_PROVIDERS: JSON.stringify([{ ...provider, baseUrl: 'https://api.example.test/?key=test-key' }]) }))
+      .toThrow('AI_PROVIDERS must list unique provider IDs');
+    expect(() => resolveAppConfig({ AI_ENABLED: 'true', AI_PROVIDER: 'groq', AI_API_KEY: 'test-key' })).toThrow(/AI_BASE_URL/);
+    expect(() => resolveAppConfig({ AI_BASE_URL: 'not a URL' })).toThrow(/AI_BASE_URL/);
+  });
 });

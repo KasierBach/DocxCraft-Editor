@@ -120,7 +120,9 @@ function createGitHubProvider({ clientId, clientSecret }: OAuthClientConfig): OA
         'user-agent': 'docxcraft',
       };
 
-      const user = (await (await fetch('https://api.github.com/user', { headers })).json()) as {
+      const userResponse = await fetch('https://api.github.com/user', { headers });
+      if (!userResponse.ok) throw new Error('GitHub profile could not be read.');
+      const user = (await userResponse.json()) as {
         id: number;
         login?: string;
         name?: string | null;
@@ -128,23 +130,22 @@ function createGitHubProvider({ clientId, clientSecret }: OAuthClientConfig): OA
         avatar_url?: string | null;
       };
 
-      let email = user.email ?? null;
-      let emailVerified = Boolean(email);
-      if (!email) {
-        const emails = (await (
-          await fetch('https://api.github.com/user/emails', { headers })
-        ).json()) as Array<{ email: string; primary: boolean; verified: boolean }>;
-        const preferred = emails.find((entry) => entry.primary && entry.verified)
-          ?? emails.find((entry) => entry.verified);
-        email = preferred?.email ?? null;
-        emailVerified = Boolean(preferred);
-      }
+      if (!Number.isSafeInteger(user.id)) throw new Error('GitHub did not return a user ID.');
+      const emailsResponse = await fetch('https://api.github.com/user/emails', { headers });
+      const emails = emailsResponse.ok ? await emailsResponse.json() as unknown : null;
+      const verified = Array.isArray(emails)
+        ? (emails as Array<{ email: string; primary: boolean; verified: boolean }>)
+            .filter((entry) => entry?.verified === true && typeof entry.email === 'string' && entry.email.trim())
+        : [];
+      const preferred = verified.find((entry) => entry.email.toLowerCase() === user.email?.toLowerCase())
+        ?? verified.find((entry) => entry.primary)
+        ?? verified[0];
 
       return {
         provider: 'github',
         providerAccountId: String(user.id),
-        email,
-        emailVerified,
+        email: preferred?.email ?? user.email ?? null,
+        emailVerified: Boolean(preferred),
         name: user.name ?? user.login ?? null,
         avatarUrl: user.avatar_url ?? null,
       };

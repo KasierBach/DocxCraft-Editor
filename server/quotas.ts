@@ -1,4 +1,5 @@
 import type { DocumentStorePort } from './types.ts';
+import type { Prisma } from './generated/prisma/client.ts';
 
 export class QuotaExceededError extends Error {
   constructor(message: string) {
@@ -11,6 +12,28 @@ export type QuotaLimits = {
   maxDocuments: number;
   maxStorageBytes: number;
 };
+
+/** Counts each retained DOCX version once, including documents in Trash. */
+export async function readOwnerUsage(db: Prisma.TransactionClient, ownerId: string) {
+  const [usage] = await db.$queryRaw<Array<{ documents: bigint; bytes: bigint }>>`
+    SELECT count(*) AS documents, COALESCE(sum(versions.bytes), 0)::bigint AS bytes
+    FROM documents AS d
+    LEFT JOIN LATERAL (
+      SELECT sum(v.size_in_bytes) AS bytes FROM document_versions AS v WHERE v.document_id = d.id
+    ) AS versions ON TRUE
+    WHERE d.owner_id = ${ownerId}::uuid
+  `;
+  return { documents: Number(usage.documents), bytes: usage.bytes };
+}
+
+export function assertOwnerQuota(usage: { documents: number; bytes: bigint }, quotas: QuotaLimits, addedBytes: bigint, createsDocument: boolean) {
+  if (createsDocument && usage.documents >= quotas.maxDocuments) {
+    throw new QuotaExceededError(`Document limit reached (${quotas.maxDocuments}).`);
+  }
+  if (addedBytes > 0n && usage.bytes + addedBytes > BigInt(quotas.maxStorageBytes)) {
+    throw new QuotaExceededError('Storage limit reached.');
+  }
+}
 
 /**
  * Enforces per-owner limits before a write. `extraBytes` is the size about to be

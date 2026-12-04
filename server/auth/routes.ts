@@ -52,6 +52,7 @@ export type SessionPayload = {
   authenticated: boolean;
   user: ReturnType<typeof toPublicUser>;
   providers: Array<{ id: OAuthProviderId; label: string }>;
+  recoveryGuestId?: string;
 };
 
 /**
@@ -63,6 +64,7 @@ export async function handleHostedSession(
   reply: FastifyReply,
   options: AccountsOptions,
 ): Promise<SessionPayload> {
+  reply.header('cache-control', 'private, no-store');
   const cookies = readCookies(request.headers.cookie);
   const existing = await options.sessions.resolve(cookies[SESSION_COOKIE_NAME]);
 
@@ -73,6 +75,7 @@ export async function handleHostedSession(
       authenticated: !existing.user.isAnonymous,
       user: toPublicUser(existing.user),
       providers: providerList(options.providers),
+      ...(existing.recoveryGuestId ? { recoveryGuestId: existing.recoveryGuestId } : {}),
     };
   }
 
@@ -167,13 +170,13 @@ export function registerAccountRoutes(app: FastifyInstance, options: AccountsOpt
 
     // Fold the guest's work into the account they just signed in to.
     const current = await options.sessions.resolve(cookies[SESSION_COOKIE_NAME]);
-    if (current?.user.isAnonymous) {
-      await options.accounts.mergeGuestIntoUser(current.user.id, userId);
-    }
+    const guestId = current?.user.isAnonymous ? current.user.id : undefined;
+    const guestMerged = guestId !== undefined && (await options.accounts.mergeGuestIntoUser(guestId, userId)) !== null;
 
     const { token, expiresAt } = await options.sessions.createForUser(userId, {
       userAgent: request.headers['user-agent'] ?? null,
       ip: request.ip,
+      recoveryGuestId: guestMerged ? guestId : undefined,
     });
     reply.header(
       'set-cookie',
@@ -205,7 +208,7 @@ async function requireSession(
 }
 
 /** Account export and deletion. Kept separate from the sign-in routes. */
-export function registerAccountDataRoutes(app: FastifyInstance, options: AccountsOptions) {
+export function registerAccountDataRoutes(app: FastifyInstance, options: AccountsOptions, flushBlobCleanup?: () => Promise<void> | undefined) {
   app.get('/api/account/export', async (request, reply) => {
     const session = await requireSession(request, reply, options);
     if (!session) return reply;
@@ -233,6 +236,7 @@ export function registerAccountDataRoutes(app: FastifyInstance, options: Account
     });
 
     await options.accounts.deleteAccount(session.user.id);
+    await flushBlobCleanup?.();
     reply.header('set-cookie', clearCookie(SESSION_COOKIE_NAME));
     return reply.code(204).send();
   });

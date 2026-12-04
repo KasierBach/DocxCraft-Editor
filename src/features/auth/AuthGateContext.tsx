@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 
 import type { AuthProvider } from '../../lib/documentApi';
+import type { RecoveryScope } from '../../lib/recoveryStore';
 
 /** Marketing and reference pages that can be opened over the running app. */
 export type AppPage = 'landing' | 'docs' | 'changelog' | 'privacy' | 'terms';
@@ -22,6 +23,8 @@ export type AuthGateContextValue = {
   providers: AuthProvider[];
   /** True while the visitor is on a guest workspace (hosted mode). */
   isAnonymous: boolean;
+  /** Hosted drafts use the verified account or guest ID. Null waits for verification. */
+  recoveryScope?: RecoveryScope;
 };
 
 export const AuthGateContext = createContext<AuthGateContextValue>({
@@ -33,6 +36,7 @@ export const AuthGateContext = createContext<AuthGateContextValue>({
   openSignIn: () => undefined,
   providers: [],
   isAnonymous: false,
+  recoveryScope: 'local',
 });
 
 /** Lets the app (e.g. the header) know whether signing out is meaningful. */

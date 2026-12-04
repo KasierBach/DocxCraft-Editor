@@ -1,0 +1,3 @@
+export const AI_CHAT_MESSAGE_LIMIT = 24;
+export const AI_CONTEXT_TEXT_LIMIT = 20_000;
+export const AI_DOCUMENT_NAME_LIMIT = 255;

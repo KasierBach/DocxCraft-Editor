@@ -22,7 +22,7 @@ export function VersionHistoryPanel({
   onRestore,
   onDownload,
 }: VersionHistoryPanelProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const [pendingAction, setPendingAction] = useState<{
     versionId: string;
     type: 'restore' | 'download' | 'compare';
@@ -84,7 +84,7 @@ export function VersionHistoryPanel({
                     : t('documents.versionNumber', { number: versions.length - index })}
                 </span>
                 <span className="saved-document-card__meta">
-                  {formatDateTime(version.createdAt)} | {formatBytes(version.sizeInBytes)}
+                  {formatDateTime(version.createdAt, language)} | {formatBytes(version.sizeInBytes)}
                 </span>
                 <div className="saved-document-card__actions">
                   <button
@@ -94,7 +94,7 @@ export function VersionHistoryPanel({
                       void handleAction(version.id, 'download', onDownload);
                     }}
                     disabled={isPending}
-                    aria-label={t('documents.downloadVersionLabel', { date: formatDateTime(version.createdAt) })}
+                    aria-label={t('documents.downloadVersionLabel', { date: formatDateTime(version.createdAt, language) })}
                   >
                     {pendingAction?.versionId === version.id && pendingAction.type === 'download'
                       ? t('documents.downloading')
@@ -117,7 +117,7 @@ export function VersionHistoryPanel({
                       void handleAction(version.id, 'restore', onRestore);
                     }}
                     disabled={isPending}
-                    aria-label={t('documents.restoreVersionLabel', { date: formatDateTime(version.createdAt) })}
+                    aria-label={t('documents.restoreVersionLabel', { date: formatDateTime(version.createdAt, language) })}
                   >
                     {pendingAction?.versionId === version.id && pendingAction.type === 'restore'
                       ? t('documents.restoring')

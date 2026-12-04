@@ -158,6 +158,7 @@ describe('GitHub provider', () => {
         email: 'mona@example.com',
         avatar_url: 'https://avatars.example/mona.png',
       },
+      emails: [{ email: 'mona@example.com', primary: true, verified: true }],
     });
 
     const profile = await completeGitHub(githubProvider());
@@ -170,10 +171,20 @@ describe('GitHub provider', () => {
       name: 'Mona Lisa',
       avatarUrl: 'https://avatars.example/mona.png',
     });
-    expect(fetchSpy).not.toHaveBeenCalledWith(
+    expect(fetchSpy).toHaveBeenCalledWith(
       'https://api.github.com/user/emails',
       expect.anything(),
     );
+  });
+
+  it('treats a public GitHub email as unverified until the addresses endpoint confirms it', async () => {
+    stubGitHubFetch({
+      user: { id: 4711, email: 'pending@example.com' },
+      emails: [{ email: 'pending@example.com', primary: true, verified: false }],
+    });
+    await expect(completeGitHub(githubProvider())).resolves.toMatchObject({
+      providerAccountId: '4711', email: 'pending@example.com', emailVerified: false,
+    });
   });
 
 

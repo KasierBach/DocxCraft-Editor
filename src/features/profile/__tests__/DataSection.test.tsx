@@ -13,6 +13,7 @@ vi.mock('../../../lib/documentApi', () => ({
 }));
 vi.mock('../../../lib/download', () => ({ triggerBlobDownload: vi.fn() }));
 vi.mock('../../../lib/navigation', () => ({ hardNavigate: vi.fn() }));
+vi.mock('../../../lib/workspaceApi', () => ({ getWorkspaceUsage: vi.fn() }));
 vi.mock('../../../lib/recoveryStore', () => ({
   listRecoverySnapshots: vi.fn(),
   clearRecoverySnapshot: vi.fn(),
@@ -22,6 +23,7 @@ import { listActivity } from '../../../lib/accountApi';
 import { deleteAccount, exportAccount, listDocuments } from '../../../lib/documentApi';
 import { triggerBlobDownload } from '../../../lib/download';
 import { clearRecoverySnapshot, listRecoverySnapshots } from '../../../lib/recoveryStore';
+import { getWorkspaceUsage } from '../../../lib/workspaceApi';
 
 const snapshot = {
   sourceKind: 'sample' as const,
@@ -49,6 +51,14 @@ describe('DataSection', () => {
 
     await waitFor(() => expect(exportAccount).toHaveBeenCalled());
     expect(triggerBlobDownload).toHaveBeenCalledWith('docxcraft-export.json', expect.anything());
+  });
+
+  it('uses the owner quota total instead of adding every visible document in a hosted workspace', async () => {
+    vi.mocked(getWorkspaceUsage).mockResolvedValue({ documents: 2, bytes: 4096, limits: null });
+    renderProfile(<DataSection />, { recoveryScope: 'account:owner' });
+
+    expect(await screen.findByText('4.0 KB')).toBeInTheDocument();
+    expect(listDocuments).not.toHaveBeenCalled();
   });
 
   it('shows when the account was last exported', async () => {
@@ -79,7 +89,7 @@ describe('DataSection', () => {
     expect(await screen.findByText(/draft\.docx/i)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /discard draft/i }));
 
-    await waitFor(() => expect(clearRecoverySnapshot).toHaveBeenCalledWith(snapshot));
+    await waitFor(() => expect(clearRecoverySnapshot).toHaveBeenCalledWith(snapshot, 'local'));
   });
 
   it('manages every stored recovery draft and targets the selected draft', async () => {

@@ -82,8 +82,8 @@ describe('AuthGate', () => {
 
     renderGate('/');
 
-    // Landing is unreachable until the instance is claimed; setup comes first.
-    expect(await screen.findByTestId('setup')).toBeInTheDocument();
+    expect(await screen.findByText('needs-setup')).toBeInTheDocument();
+    expect(screen.queryByTestId('setup')).not.toBeInTheDocument();
   });
 
   it('shows sign-in for a claimed instance without a session', async () => {
@@ -93,9 +93,15 @@ describe('AuthGate', () => {
       authenticated: false,
     });
 
-    renderGate('/');
+    renderGate('/app');
 
     expect(await screen.findByTestId('login')).toBeInTheDocument();
+  });
+
+  it('shows public documentation while an unclaimed instance checks its session', async () => {
+    vi.mocked(readAuthSession).mockImplementation(() => new Promise(() => {}));
+    renderGate('/docs');
+    expect(await screen.findByTestId('docs')).toBeInTheDocument();
   });
 
   it('falls through to the app when the session check fails', async () => {

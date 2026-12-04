@@ -86,14 +86,14 @@
 
 .mode-picker__option--active {
   background: var(--nb-green);
-  color: var(--nb-black);
+  color: var(--nb-accent-contrast);
 }
 
 .mode-picker__option--active::after {
   content: '';
   position: absolute;
   inset: 3px;
-  border: 1.5px solid var(--nb-black);
+  border: 1.5px solid currentColor;
   pointer-events: none;
 }
 

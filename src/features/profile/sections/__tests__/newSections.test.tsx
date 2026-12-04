@@ -45,7 +45,8 @@ describe('new profile sections', () => {
       model: 'gpt-test',
       baseUrl: 'https://api.example.com/v1',
       providers: [
-        { id: 'openai-compatible', label: 'OpenAI-compatible', protocol: 'openai-compatible', defaultBaseUrl: 'https://api.openai.com/v1', models: ['gpt-test'], capabilities: ['streaming', 'tools'] },
+        { id: 'openai-compatible', label: 'OpenAI-compatible', protocol: 'openai-compatible', defaultBaseUrl: 'https://api.example.com/v1', models: ['gpt-test', 'gpt-next'], capabilities: ['streaming'] },
+        { id: 'groq', label: 'Groq', protocol: 'openai-compatible', defaultBaseUrl: 'https://groq.example.test/v1', models: ['groq-model'], capabilities: ['streaming'] },
       ],
       keySource: 'operator-env',
       apiKeyConfigured: true,
@@ -72,15 +73,16 @@ describe('new profile sections', () => {
 
     expect(await screen.findByRole('heading', { name: 'AI assistant' })).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Base URL' })).toHaveAttribute('readonly');
-    await user.clear(screen.getByRole('combobox', { name: 'Model' }));
-    await user.type(screen.getByRole('combobox', { name: 'Model' }), 'gpt-next');
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Provider' }), 'groq');
+    expect(screen.getByRole('textbox', { name: 'Base URL' })).toHaveValue('https://groq.example.test/v1');
+    expect(screen.getByRole('combobox', { name: 'Model' })).toHaveValue('groq-model');
+    expect(screen.queryByRole('option', { name: 'gpt-next' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('checkbox', { name: /enable ai/i }));
     await user.click(screen.getByRole('button', { name: 'Save' }));
 
     await waitFor(() => expect(vi.mocked(updateAiSettings).mock.calls[0]?.[0]).toEqual({
-      provider: 'openai-compatible',
-      model: 'gpt-next',
-      baseUrl: 'https://api.example.com/v1',
+      provider: 'groq',
+      model: 'groq-model',
       enabled: false,
     }));
   });

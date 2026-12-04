@@ -12,9 +12,19 @@ export const DOCX_CORPUS = [
   { name: 'image-only', body: image(1), texts: [], images: 1, tables: 0, merged: false, linked: false },
   { name: 'merged-table-two-images', body: image(1) + paragraph('Between similar images') + table + image(2), texts: ['Between similar images', 'Merged heading', 'Left cell', 'Right cell'], images: 2, tables: 1, merged: true, linked: false },
   { name: 'moderate-150-paragraphs', body: Array.from({ length: 150 }, (_, index) => paragraph(`Paragraph ${index + 1} — kiểm tra cấu trúc`)).join(''), texts: ['Paragraph 1 — kiểm tra cấu trúc', 'Paragraph 150 — kiểm tra cấu trúc'], images: 0, tables: 0, merged: false, linked: false },
+  {
+    name: 'landscape-with-header-footer-and-footnote',
+    body: '<w:p><w:r><w:t>Landscape report body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>',
+    texts: ['Landscape report body'],
+    images: 0,
+    tables: 0,
+    merged: false,
+    linked: false,
+    supplementaryParts: true,
+  },
 ] as const;
 
-export async function createCorpusDocx(body: string): Promise<Buffer> {
+export async function createCorpusDocx(body: string, supplementaryParts = false): Promise<Buffer> {
   const zip = new JSZip();
   zip.file('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>');
   zip.file('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDocument" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
@@ -24,5 +34,33 @@ export async function createCorpusDocx(body: string): Promise<Buffer> {
   // A fixed 1x1 PNG, enlarged by DrawingML; both positions deliberately use
   // the same asset so identity cannot be inferred just from image contents.
   zip.file('word/media/synthetic.png', Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1sAAAAASUVORK5CYII=', 'base64'));
+  if (supplementaryParts) {
+    const ns = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+    const supplements = [
+      { type: 'header', file: 'header1.xml', xml: `<w:hdr xmlns:w="${ns}">${paragraph('Quarterly report header')}</w:hdr>` },
+      { type: 'footer', file: 'footer1.xml', xml: `<w:ftr xmlns:w="${ns}">${paragraph('Quarterly report footer')}</w:ftr>` },
+      {
+        type: 'footnotes',
+        file: 'footnotes.xml',
+        xml: `<w:footnotes xmlns:w="${ns}">`
+          + '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>'
+          + '<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>'
+          + '<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> Reviewed source footnote</w:t></w:r></w:p></w:footnote>'
+          + '</w:footnotes>',
+      },
+    ];
+    const types = await zip.file('[Content_Types].xml')!.async('string');
+    const relationships = await zip.file('word/_rels/document.xml.rels')!.async('string');
+    for (const part of supplements) zip.file(`word/${part.file}`, part.xml);
+    zip.file('[Content_Types].xml', types.replace('</Types>', supplements.map(({ type, file }) =>
+      `<Override PartName="/word/${file}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${type}+xml"/>`).join('') + '</Types>'));
+    zip.file('word/_rels/document.xml.rels', relationships.replace('</Relationships>', supplements.map(({ type, file }) =>
+      `<Relationship Id="rId_${type}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${type}" Target="${file}"/>`).join('') + '</Relationships>'));
+    const document = await zip.file('word/document.xml')!.async('string');
+    zip.file('word/document.xml', document.replace(
+      '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>',
+      '<w:sectPr><w:headerReference w:type="default" r:id="rId_header"/><w:footerReference w:type="default" r:id="rId_footer"/><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>',
+    ));
+  }
   return zip.generateAsync({ type: 'nodebuffer' });
 }

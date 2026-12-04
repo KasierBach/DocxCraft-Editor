@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import type { PrismaClient } from './generated/prisma/client.ts';
+import { readOwnerUsage } from './quotas.ts';
 
 export type ShareRole = 'viewer' | 'editor';
 
@@ -74,7 +75,10 @@ export class WorkspaceService {
   }
 
   async listDocuments(userId: string, options: { query?: string; folder?: string; tag?: string; starred?: boolean } = {}) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId, emailVerified: true, isAnonymous: false, deletedAt: null },
+      select: { email: true },
+    });
     const query = options.query?.trim();
     const owned = await this.prisma.document.findMany({
       where: {
@@ -126,11 +130,8 @@ export class WorkspaceService {
   }
 
   async usage(userId: string) {
-    const [count, total] = await Promise.all([
-      this.prisma.document.count({ where: { ownerId: userId, deletedAt: null } }),
-      this.prisma.document.aggregate({ where: { ownerId: userId, deletedAt: null }, _sum: { sizeInBytes: true } }),
-    ]);
-    return { documents: count, bytes: Number(total._sum.sizeInBytes ?? 0) };
+    const { documents, bytes } = await readOwnerUsage(this.prisma, userId);
+    return { documents, bytes: Number(bytes) };
   }
 
   async updateMetadata(userId: string, documentId: string, input: { folder?: string | null; tags?: string[]; isStarred?: boolean }) {
@@ -165,9 +166,12 @@ export class WorkspaceService {
   }
 
   async requireAccess(userId: string, documentId: string, required: ShareRole = 'viewer') {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
     const owned = await this.prisma.document.findFirst({ where: { id: documentId, ownerId: userId, deletedAt: null } });
     if (owned) return { document: owned, role: 'owner' as const };
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId, emailVerified: true, isAnonymous: false, deletedAt: null },
+      select: { email: true },
+    });
     if (!user?.email) throw new WorkspaceError('Document not found.', 404);
 
     const share = await this.prisma.documentShare.findFirst({
@@ -195,7 +199,7 @@ export class WorkspaceService {
       create: { documentId, email: normalizedEmail, role },
       update: { role },
     });
-    const recipient = await this.prisma.user.findFirst({ where: { email: normalizedEmail, deletedAt: null } });
+    const recipient = await this.prisma.user.findUnique({ where: { email: normalizedEmail, emailVerified: true, isAnonymous: false, deletedAt: null } });
     if (recipient && recipient.id !== userId) {
       await this.prisma.notification.create({ data: { userId: recipient.id, type: 'document.shared', payload: { documentId, role } } });
     }
@@ -283,11 +287,7 @@ export class WorkspaceService {
   }
 
   async getAiPreference(userId: string) {
-    return this.prisma.aiPreference.upsert({
-      where: { userId },
-      create: { userId },
-      update: {},
-    });
+    return this.prisma.aiPreference.findUnique({ where: { userId } });
   }
 
   async updateAiPreference(userId: string, input: { provider?: string; model?: string; baseUrl?: string | null; enabled?: boolean }) {

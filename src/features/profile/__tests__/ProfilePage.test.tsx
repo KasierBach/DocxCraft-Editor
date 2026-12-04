@@ -21,6 +21,10 @@ vi.mock('../../../lib/accountApi', () => ({
   disconnectProvider: vi.fn(),
 }));
 vi.mock('../../../lib/download', () => ({ triggerBlobDownload: vi.fn() }));
+vi.mock('../../../lib/workspaceApi', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../lib/workspaceApi')>(),
+  getWorkspaceUsage: vi.fn(),
+}));
 vi.mock('../../../lib/navigation', () => ({ hardNavigate: vi.fn() }));
 vi.mock('../../../lib/recoveryStore', () => ({
   readRecoverySnapshot: vi.fn(),
@@ -31,6 +35,7 @@ vi.mock('../../../lib/recoveryStore', () => ({
 import { listActivity, listProviders, listSessions } from '../../../lib/accountApi';
 import { listDocuments, readAuthSession } from '../../../lib/documentApi';
 import { listRecoverySnapshots, readRecoverySnapshot } from '../../../lib/recoveryStore';
+import { getWorkspaceUsage } from '../../../lib/workspaceApi';
 
 function renderPage(route: string) {
   return renderProfile(
@@ -59,6 +64,7 @@ describe('ProfilePage', () => {
       },
     });
     vi.mocked(listDocuments).mockResolvedValue([]);
+    vi.mocked(getWorkspaceUsage).mockResolvedValue({ documents: 0, bytes: 0, limits: null });
     vi.mocked(listSessions).mockResolvedValue([]);
     vi.mocked(listActivity).mockResolvedValue({ events: [], nextCursor: null });
     vi.mocked(listProviders).mockResolvedValue([]);
@@ -119,6 +125,7 @@ describe('ProfilePage', () => {
     vi.mocked(listProviders).mockResolvedValue([
       { id: 'google', label: 'Google', linkedAt: '2026-01-02T03:04:05.000Z' },
     ]);
+    vi.mocked(getWorkspaceUsage).mockResolvedValue({ documents: 2, bytes: 8192, limits: null });
     vi.mocked(listRecoverySnapshots).mockResolvedValue([
       {
         sourceKind: 'saved-document',
@@ -153,7 +160,7 @@ describe('ProfilePage', () => {
       'src',
       '/api/account/avatar',
     );
-    expect(screen.getByText('2.0 KB')).toBeInTheDocument();
+    expect(await screen.findByText('8.0 KB')).toBeInTheDocument();
     expect(screen.getByText(/joined/i)).toBeInTheDocument();
     expect(container.querySelector('.profile-chip')).toHaveTextContent('Google');
     expect(container.querySelector('.profile-chip')).toHaveClass('profile-chip--linked');

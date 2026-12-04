@@ -5,6 +5,25 @@ test.beforeEach(() => {
 });
 
 test('profile AI, notifications, organization tools, and template import flows work', async ({ page }) => {
+  const provider = {
+    id: 'openai-compatible',
+    label: 'OpenAI-compatible',
+    protocol: 'openai-compatible',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    models: ['gpt-test', 'gpt-next'],
+    capabilities: ['streaming', 'tools'],
+  };
+  let aiSettings = {
+    enabled: true,
+    provider: provider.id,
+    model: 'gpt-test',
+    baseUrl: provider.defaultBaseUrl,
+    providers: [provider],
+    keySource: 'operator-env',
+    apiKeyConfigured: true,
+    usage: { requests: 2, inputTokens: 0, outputTokens: 0, windowStarted: '2026-09-20T00:00:00.000Z' },
+    maxRequestsPerHour: 30,
+  };
   let document = {
     id: 'd1',
     name: 'Report.docx',
@@ -19,10 +38,10 @@ test('profile AI, notifications, organization tools, and template import flows w
   await page.route('**/api/ai/settings', async (route) => {
     if (route.request().method() === 'PATCH') {
       const body = route.request().postDataJSON() as { provider?: string; model?: string; enabled?: boolean };
-      await route.fulfill({ json: { provider: body.provider ?? 'openai-compatible', model: body.model ?? 'gpt-test', baseUrl: 'https://ai.example/v1', enabled: body.enabled ?? true, providers: [{ id: 'openai-compatible', label: 'OpenAI-compatible', protocol: 'openai-compatible', defaultBaseUrl: 'https://api.openai.com/v1', models: ['gpt-test'], capabilities: ['streaming', 'tools'] }] } });
-      return;
+      expect(body).toMatchObject({ provider: provider.id, model: 'gpt-next' });
+      aiSettings = { ...aiSettings, ...body };
     }
-    await route.fulfill({ json: { enabled: true, provider: 'openai-compatible', model: 'gpt-test', baseUrl: 'https://ai.example/v1', providers: [{ id: 'openai-compatible', label: 'OpenAI-compatible', protocol: 'openai-compatible', defaultBaseUrl: 'https://api.openai.com/v1', models: ['gpt-test'], capabilities: ['streaming', 'tools'] }], keySource: 'operator-env', apiKeyConfigured: true, usage: { requests: 2, inputTokens: 0, outputTokens: 0, windowStarted: '2026-09-20T00:00:00.000Z' }, maxRequestsPerHour: 30 } });
+    await route.fulfill({ json: aiSettings });
   });
   await page.route('**/api/workspace/notifications*', async (route) => {
     if (route.request().method() === 'POST') {
@@ -50,8 +69,10 @@ test('profile AI, notifications, organization tools, and template import flows w
 
   await page.goto('/settings/ai');
   await expect(page.getByRole('heading', { name: 'AI assistant' })).toBeVisible();
-  await page.getByRole('combobox', { name: 'Model' }).fill('gpt-next');
+  const model = page.getByRole('combobox', { name: 'Model' });
+  await model.selectOption('gpt-next');
   await page.getByRole('button', { name: 'Save' }).click();
+  await expect(model).toHaveValue('gpt-next');
   await expect(page.getByText(/2 of 30 requests/i)).toBeVisible();
 
   await page.goto('/app');

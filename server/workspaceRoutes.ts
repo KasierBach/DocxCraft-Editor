@@ -1,92 +1,30 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { AI_CHAT_MESSAGE_LIMIT, AI_CONTEXT_TEXT_LIMIT, AI_DOCUMENT_NAME_LIMIT } from '../shared/aiLimits.ts';
 
 import { readCookies } from './cookies.ts';
 import type { AccountsOptions } from './auth/routes.ts';
 import type { AuditService } from './audit.ts';
+import type { AiProviderConfig, AppConfig } from './config.ts';
 import { SESSION_COOKIE_NAME } from './session.ts';
 import { WorkspaceError, WorkspaceService, type ShareRole } from './workspace.ts';
 
-export type AiGatewayConfig = {
-  enabled: boolean;
-  apiKey?: string;
-  provider: string;
-  baseUrl: string;
-  model: string;
-  maxRequestsPerHour: number;
-};
+export type AiGatewayConfig = AppConfig['ai'];
 
 const AI_PROVIDER_TIMEOUT_MS = 120_000;
 
-export const AI_PROVIDER_OPTIONS = [
-  {
-    id: 'openai-compatible',
-    label: 'OpenAI-compatible',
-    protocol: 'openai-compatible',
-    defaultBaseUrl: 'https://api.openai.com/v1',
-    models: ['gpt-4o-mini', 'gpt-4.1-mini'],
-    capabilities: ['streaming'],
-  },
-  {
-    id: 'groq',
-    label: 'Groq',
-    protocol: 'openai-compatible',
-    defaultBaseUrl: 'https://api.groq.com/openai/v1',
-    models: ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b'],
-    capabilities: ['streaming'],
-  },
-  {
-    id: 'openrouter',
-    label: 'OpenRouter',
-    protocol: 'openai-compatible',
-    defaultBaseUrl: 'https://openrouter.ai/api/v1',
-    models: ['openai/gpt-4o-mini', 'anthropic/claude-3.5-sonnet'],
-    capabilities: ['streaming'],
-  },
-  {
-    id: 'ollama',
-    label: 'Ollama',
-    protocol: 'openai-compatible',
-    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
-    models: ['llama3.2', 'qwen2.5'],
-    capabilities: ['streaming'],
-  },
-  {
-    id: 'mistral',
-    label: 'Mistral',
-    protocol: 'openai-compatible',
-    defaultBaseUrl: 'https://api.mistral.ai/v1',
-    models: ['mistral-small-latest', 'mistral-large-latest'],
-    capabilities: ['streaming'],
-  },
-  {
-    id: 'anthropic',
-    label: 'Anthropic',
-    protocol: 'anthropic',
-    defaultBaseUrl: 'https://api.anthropic.com/v1',
-    models: ['claude-3-5-haiku-latest', 'claude-3-5-sonnet-latest'],
-    capabilities: ['streaming'],
-  },
-  {
-    id: 'gemini',
-    label: 'Google Gemini',
-    protocol: 'gemini',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com',
-    models: ['gemini-2.0-flash', 'gemini-2.5-flash'],
-    capabilities: ['streaming'],
-  },
+const AI_PROVIDER_OPTIONS = [
+  { id: 'openai-compatible', label: 'OpenAI-compatible', protocol: 'openai-compatible' },
+  { id: 'groq', label: 'Groq', protocol: 'openai-compatible' },
+  { id: 'openrouter', label: 'OpenRouter', protocol: 'openai-compatible' },
+  { id: 'ollama', label: 'Ollama', protocol: 'openai-compatible' },
+  { id: 'mistral', label: 'Mistral', protocol: 'openai-compatible' },
+  { id: 'anthropic', label: 'Anthropic', protocol: 'anthropic' },
+  { id: 'gemini', label: 'Google Gemini', protocol: 'gemini' },
 ] as const;
 
 function providerOption(provider: string) {
-  return AI_PROVIDER_OPTIONS.find((option) => option.id === provider) ?? AI_PROVIDER_OPTIONS[0];
-}
-
-function resolveAiBaseUrl(provider: string, config: AiGatewayConfig, preferenceBaseUrl: string | null) {
-  const configHasCatalogProvider = AI_PROVIDER_OPTIONS.some((option) => option.id === config.provider);
-  if (provider === config.provider || (!configHasCatalogProvider && provider === 'openai-compatible')) {
-    return preferenceBaseUrl ?? config.baseUrl;
-  }
-  return providerOption(provider).defaultBaseUrl;
+  return AI_PROVIDER_OPTIONS.find((option) => option.id === provider);
 }
 
 const documentIdParams = z.object({ documentId: z.string().uuid() });
@@ -109,8 +47,12 @@ const tokenBody = z.object({ name: z.string().max(80).default('API token'), expi
 const tokenParams = z.object({ tokenId: z.string().uuid() });
 const aiSettingsBody = z.object({ provider: z.string().min(1).max(80).optional(), model: z.string().min(1).max(160).optional(), baseUrl: z.string().url().nullable().optional(), enabled: z.boolean().optional() });
 const aiBody = z.object({
-  messages: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().min(1).max(20_000) })).min(1).max(24),
-  context: z.object({ selection: z.string().max(20_000).optional(), paragraph: z.string().max(20_000).optional(), documentName: z.string().max(255).optional() }).optional(),
+  messages: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().min(1).max(AI_CONTEXT_TEXT_LIMIT) })).min(1).max(AI_CHAT_MESSAGE_LIMIT),
+  context: z.object({
+    selection: z.string().max(AI_CONTEXT_TEXT_LIMIT).optional(),
+    paragraph: z.string().max(AI_CONTEXT_TEXT_LIMIT).optional(),
+    documentName: z.string().max(AI_DOCUMENT_NAME_LIMIT).optional(),
+  }).optional(),
 });
 
 async function requireSession(request: FastifyRequest, reply: FastifyReply, accounts: AccountsOptions) {
@@ -202,7 +144,7 @@ async function pipeEventStream(
 
 async function streamOpenAiCompatible(
   reply: FastifyReply,
-  config: AiGatewayConfig,
+  config: AiProviderConfig,
   model: string,
   messages: Array<{ role: string; content: string }>,
   signal: AbortSignal,
@@ -210,6 +152,7 @@ async function streamOpenAiCompatible(
   const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const response = await fetch(endpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: { authorization: `Bearer ${config.apiKey}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model, messages, stream: true }),
     signal,
@@ -225,7 +168,7 @@ async function streamOpenAiCompatible(
 
 async function streamAnthropic(
   reply: FastifyReply,
-  config: AiGatewayConfig,
+  config: AiProviderConfig,
   model: string,
   messages: Array<{ role: string; content: string }>,
   signal: AbortSignal,
@@ -233,8 +176,9 @@ async function streamAnthropic(
   const system = messages.find((message) => message.role === 'system')?.content;
   const response = await fetch(`${config.baseUrl.replace(/\/$/, '')}/messages`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
-      'x-api-key': config.apiKey ?? '',
+      'x-api-key': config.apiKey,
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
@@ -258,16 +202,17 @@ async function streamAnthropic(
 
 async function streamGemini(
   reply: FastifyReply,
-  config: AiGatewayConfig,
+  config: AiProviderConfig,
   model: string,
   messages: Array<{ role: string; content: string }>,
   signal: AbortSignal,
 ) {
   const baseUrl = config.baseUrl.replace(/\/$/, '');
   const versionedBaseUrl = baseUrl.endsWith('/v1beta') ? baseUrl : `${baseUrl}/v1beta`;
-  const endpoint = `${versionedBaseUrl}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey ?? '')}`;
+  const endpoint = `${versionedBaseUrl}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey)}`;
   const response = await fetch(endpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       contents: messages.map((message) => ({
@@ -286,8 +231,7 @@ async function streamGemini(
 
 async function streamAiProvider(
   reply: FastifyReply,
-  config: AiGatewayConfig,
-  provider: string,
+  config: AiProviderConfig,
   model: string,
   messages: Array<{ role: string; content: string }>,
   disconnectSignal?: AbortSignal,
@@ -297,7 +241,7 @@ async function streamAiProvider(
   const signal = disconnectSignal
     ? AbortSignal.any([AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS), disconnectSignal])
     : AbortSignal.timeout(AI_PROVIDER_TIMEOUT_MS);
-  switch (providerOption(provider).protocol) {
+  switch (providerOption(config.id)?.protocol) {
     case 'anthropic':
       await streamAnthropic(reply, config, model, messages, signal);
       return;
@@ -314,6 +258,21 @@ export function registerWorkspaceRoutes(
   options: { accounts: AccountsOptions; workspace: WorkspaceService; ai: AiGatewayConfig; audit?: AuditService; quotas?: { maxDocuments: number; maxStorageBytes: number } },
 ) {
   const { accounts, workspace, ai, quotas } = options;
+  const configured = ai.providers ?? (ai.apiKey
+    ? [{ id: ai.provider, baseUrl: ai.baseUrl, models: [ai.model], apiKey: ai.apiKey }]
+    : []);
+  const providers = configured.map(({ id, baseUrl, models }) => {
+    const option = providerOption(id);
+    return {
+      id, label: option?.label ?? id, protocol: option?.protocol ?? 'openai-compatible',
+      defaultBaseUrl: baseUrl, models, capabilities: ['streaming'],
+    };
+  });
+  const resolveAiSelection = (preference: { provider: string; model: string } | null) => {
+    const provider = preference ? configured.find(({ id }) => id === preference.provider) : configured[0];
+    const model = provider?.models.find((candidate) => candidate === preference?.model) ?? provider?.models[0];
+    return { provider, model };
+  };
 
   app.get('/api/public/documents', async (request, reply) => {
     const authorization = request.headers.authorization;
@@ -437,15 +396,15 @@ export function registerWorkspaceRoutes(
     const session = await requireSession(request, reply, accounts);
     if (!session) return reply;
     const [preference, usage] = await Promise.all([workspace.getAiPreference(session.user.id), workspace.aiUsage(session.user.id)]);
-    const provider = preference.provider || ai.provider;
+    const { provider, model } = resolveAiSelection(preference);
     return {
-      enabled: ai.enabled && preference.enabled,
-      provider,
-      model: preference.model || ai.model,
-      baseUrl: resolveAiBaseUrl(provider, ai, preference.baseUrl),
-      providers: AI_PROVIDER_OPTIONS,
+      enabled: ai.enabled && Boolean(provider) && (preference?.enabled ?? true),
+      provider: provider?.id ?? '',
+      model: model ?? '',
+      baseUrl: provider?.baseUrl ?? null,
+      providers,
       keySource: 'operator-env',
-      apiKeyConfigured: Boolean(ai.apiKey),
+      apiKeyConfigured: Boolean(provider),
       usage,
       maxRequestsPerHour: ai.maxRequestsPerHour,
     };
@@ -455,19 +414,25 @@ export function registerWorkspaceRoutes(
     const session = await requireSession(request, reply, accounts);
     if (!session) return reply;
     const input = parse(aiSettingsBody, request.body);
+    const current = resolveAiSelection(await workspace.getAiPreference(session.user.id));
+    const provider = input.provider === undefined ? current.provider : configured.find(({ id }) => id === input.provider);
+    if (!provider && (input.provider !== undefined || input.model !== undefined || input.enabled)) {
+      throw new WorkspaceError('Select an AI provider configured by the operator.', 400);
+    }
+    if (input.model !== undefined && !provider?.models.includes(input.model)) {
+      throw new WorkspaceError('The selected AI model is not configured for this provider.', 400);
+    }
+    const model = input.model ?? (provider === current.provider ? current.model : provider?.models[0]);
     const preference = await workspace.updateAiPreference(session.user.id, {
-      ...input,
-      // Endpoints stay operator-owned; a null preference selects the catalog
-      // default for the chosen provider without carrying an old provider URL.
+      provider: provider?.id, model, enabled: input.enabled,
       baseUrl: null,
     });
-    const provider = preference.provider || ai.provider;
     return {
-      provider,
-      model: preference.model,
-      baseUrl: resolveAiBaseUrl(provider, ai, preference.baseUrl),
-      enabled: ai.enabled && preference.enabled,
-      providers: AI_PROVIDER_OPTIONS,
+      provider: provider?.id ?? '',
+      model: model ?? '',
+      baseUrl: provider?.baseUrl ?? null,
+      enabled: ai.enabled && Boolean(provider) && preference.enabled,
+      providers,
     };
   });
 
@@ -476,7 +441,10 @@ export function registerWorkspaceRoutes(
     if (!session) return reply;
     const body = parse(aiBody, request.body);
     const preference = await workspace.getAiPreference(session.user.id);
-    if (!ai.enabled || !ai.apiKey || !preference.enabled) throw new WorkspaceError('AI is disabled. Configure an operator key and enable AI first.', 503);
+    const { provider, model } = resolveAiSelection(preference);
+    if (!ai.enabled || !provider || !model || preference?.enabled === false) {
+      throw new WorkspaceError('AI is disabled. Configure an operator key and enable AI first.', 503);
+    }
     await workspace.consumeAiQuota(session.user.id, ai.maxRequestsPerHour);
     const context = body.context
       ? `\nDocument: ${body.context.documentName ?? 'Untitled'}\nSelection: ${body.context.selection ?? '(none)'}\nParagraph: ${body.context.paragraph ?? '(none)'}`
@@ -494,9 +462,7 @@ export function registerWorkspaceRoutes(
     const disconnect = new AbortController();
     reply.raw.on('close', () => disconnect.abort());
     try {
-      const provider = preference.provider || ai.provider;
-      const config = { ...ai, baseUrl: resolveAiBaseUrl(provider, ai, preference.baseUrl) };
-      await streamAiProvider(reply, config, provider, preference.model || ai.model, messages, disconnect.signal);
+      await streamAiProvider(reply, provider, model, messages, disconnect.signal);
     } catch (error) {
       if (error instanceof WorkspaceError) throw error;
       throw new WorkspaceError('The AI provider could not be reached.', 502);

@@ -53,7 +53,7 @@ export function SavedDocumentsPanel({
   onDuplicate,
   onDownload,
 }: SavedDocumentsPanelProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const [editingDocumentId, setEditingDocumentId] = useState<string | null>(null);
   const [confirmDeleteDocumentId, setConfirmDeleteDocumentId] = useState<string | null>(null);
   const [pendingDocumentAction, setPendingDocumentAction] = useState<PendingDocumentAction | null>(
@@ -285,12 +285,12 @@ export function SavedDocumentsPanel({
               <span className="saved-document-card__name">{document.name}</span>
               <span className="saved-document-card__meta">
                 {formatBytes(document.sizeInBytes)} |{' '}
-                {t('documents.updated', { date: formatDateTime(document.updatedAt) })}
+                {t('documents.updated', { date: formatDateTime(document.updatedAt, language) })}
               </span>
               <span className="saved-document-card__meta">
                 {t('documents.versionsCount', { count: document.versionCount })}
                 {document.lastOpenedAt
-                  ? ` | ${t('documents.opened', { date: formatDateTime(document.lastOpenedAt) })}`
+                  ? ` | ${t('documents.opened', { date: formatDateTime(document.lastOpenedAt, language) })}`
                   : ''}
               </span>
               {pendingType === 'open' && (

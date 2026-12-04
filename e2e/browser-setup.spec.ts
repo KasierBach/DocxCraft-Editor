@@ -1,8 +1,9 @@
+import { WEB_ORIGIN } from './fixtures/apiOrigin';
 import { expect, test } from './fixtures/documents';
 
 test('browser setup does not restore an app origin before navigation or seed another origin', async ({ context, page }) => {
   const before = await context.storageState();
-  expect(before.origins.find(({ origin }) => origin === 'http://127.0.0.1:5136')).toBeUndefined();
+  expect(before.origins.find(({ origin }) => origin === WEB_ORIGIN)).toBeUndefined();
   await page.route('http://other.test/**', (route) => route.fulfill({
     contentType: 'text/html', body: '<p>Other origin</p>',
   }));
@@ -55,7 +56,7 @@ test.describe('explicit visitor state', () => {
   test.use({ storageState: {
     cookies: [{ name: 'visitor', value: 'custom', domain: '127.0.0.1', path: '/',
       expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' }],
-    origins: [{ origin: 'http://127.0.0.1:5136', localStorage: [
+    origins: [{ origin: WEB_ORIGIN, localStorage: [
       { name: 'docxcraft:onboarded', value: 'pending' },
       { name: 'custom-marker', value: 'preserved' },
     ] }],

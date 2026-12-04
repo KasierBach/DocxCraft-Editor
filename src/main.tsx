@@ -1,11 +1,12 @@
 import React, { lazy, Suspense } from 'react';
 import ReactDOM from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter } from 'react-router';
+import { createBrowserRouter } from 'react-router';
+import { RouterProvider } from 'react-router/dom';
 
-import '@eigenpal/docx-editor-react/styles.css';
 import './app.css';
 import { AuthGate } from './features/auth/AuthGate';
+import { EditorNavigationGuard } from './features/auth/EditorNavigationGuard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { I18nProvider, useTranslation } from './i18n';
 
@@ -27,21 +28,26 @@ const queryClient = new QueryClient({
   },
 });
 
+const router = createBrowserRouter([{
+  path: '*',
+  element: (
+    <I18nProvider>
+      <ErrorBoundary>
+        <QueryClientProvider client={queryClient}>
+          <Suspense fallback={<EditorLoading />}>
+            <AuthGate>
+              <App NavigationGuard={EditorNavigationGuard} />
+            </AuthGate>
+          </Suspense>
+        </QueryClientProvider>
+      </ErrorBoundary>
+    </I18nProvider>
+  ),
+}]);
+
 ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
-    <BrowserRouter>
-      <I18nProvider>
-        <ErrorBoundary>
-          <QueryClientProvider client={queryClient}>
-            <Suspense fallback={<EditorLoading />}>
-              <AuthGate>
-                <App />
-              </AuthGate>
-            </Suspense>
-          </QueryClientProvider>
-        </ErrorBoundary>
-      </I18nProvider>
-    </BrowserRouter>
+    <RouterProvider router={router} />
   </React.StrictMode>,
 );
 

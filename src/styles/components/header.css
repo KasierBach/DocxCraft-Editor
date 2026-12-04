@@ -62,7 +62,7 @@
   border: 1.5px solid var(--nb-black);
   padding: 1px 6px;
   width: fit-content;
-  color: var(--nb-black);
+  color: var(--nb-accent-contrast);
   letter-spacing: 0.05em;
 }
 
@@ -141,6 +141,15 @@
 .action-button--primary {
   background: var(--nb-blue);
   color: var(--nb-white);
+}
+
+.topbar :is(.action-button--primary, .action-button--menu) {
+  color: var(--nb-accent-contrast);
+}
+
+.topbar :is(button, input):focus-visible {
+  outline: 2px solid var(--nb-black);
+  outline-offset: 2px;
 }
 
 .action-button--refresh {
@@ -282,16 +291,18 @@
 
 .status-badge--connected {
   background: var(--nb-blue) !important;
-  color: var(--nb-white);
+  color: var(--nb-accent-contrast);
 }
 
-.status-badge--offline {
+.status-badge--offline,
+.status-badge--unavailable {
   background: var(--nb-danger-surface) !important;
   color: var(--nb-danger);
 }
 
 .status-badge--checking {
   background: var(--nb-warning-bg) !important;
+  color: var(--nb-warning-text);
 }
 
 @media (max-width: 1420px) {

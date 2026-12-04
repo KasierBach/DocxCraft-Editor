@@ -1,8 +1,9 @@
+import { API_ORIGIN } from './fixtures/apiOrigin';
 import type { Page } from '@playwright/test';
 import JSZip from 'jszip';
 import { createDocxFixture, expect, openSavedDocument, test } from './fixtures/documents';
 
-const API_BASE = 'http://127.0.0.1:4175';
+const API_BASE = API_ORIGIN;
 const TEXT_A = 'Bản lưu A tiếng Việt';
 const TEXT_B = 'Chỉnh sửa B chưa lưu';
 

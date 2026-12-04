@@ -13,6 +13,7 @@ type ProfileHarnessOptions = {
   isAnonymous?: boolean;
   providers?: AuthProvider[];
   route?: string;
+  recoveryScope?: AuthGateContextValue['recoveryScope'];
 };
 
 /** Renders a profile component with the query client, router, and auth context it needs. */
@@ -28,6 +29,7 @@ export function renderProfile(ui: ReactElement, options: ProfileHarnessOptions =
     openSignIn: () => undefined,
     providers: options.providers ?? [],
     isAnonymous: options.isAnonymous ?? false,
+    recoveryScope: options.recoveryScope,
   };
 
   return render(

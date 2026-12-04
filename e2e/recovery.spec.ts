@@ -1,3 +1,4 @@
+import { API_ORIGIN } from './fixtures/apiOrigin';
 import JSZip from 'jszip';
 import { createDocxFixture, expect, openSavedDocument, test } from './fixtures/documents';
 
@@ -59,7 +60,7 @@ test('F09: saving B preserves A while its native recovery transaction is pending
       return (await store.listRecoverySnapshots()).map((snapshot) => snapshot.documentId);
     })).toEqual([a.id]);
     expect(new URL(page.url()).searchParams.get('documentId')).toBe(b.id);
-    const storedB = await request.get(`http://127.0.0.1:4175/api/documents/${b.id}/content`);
+    const storedB = await request.get(`${API_ORIGIN}/api/documents/${b.id}/content`);
     const zipB = await JSZip.loadAsync(await storedB.body());
     expect(await zipB.file('word/document.xml')!.async('string')).toContain('Original B');
   } finally {
@@ -86,7 +87,7 @@ test('F09: unsaved native IndexedDB bytes survive reload and restore into the re
     return snapshot ? Array.from(new Uint8Array(snapshot.buffer)) : [];
   }, document.id).then(async (bytes) => bytes.length
     ? (await JSZip.loadAsync(Buffer.from(bytes))).file('word/document.xml')!.async('string') : '')).toContain('Bản phục hồi chưa lưu');
-  const persisted = await request.get(`http://127.0.0.1:4175/api/documents/${document.id}/content`);
+  const persisted = await request.get(`${API_ORIGIN}/api/documents/${document.id}/content`);
   const persistedZip = await JSZip.loadAsync(await persisted.body());
   expect(await persistedZip.file('word/document.xml')!.async('string')).toContain('Server original');
   page.once('dialog', (dialog) => dialog.accept());
@@ -136,6 +137,85 @@ test('F09: target A restores even when B is newer, and discarding A leaves B int
   });
   expect(stored.find((snapshot) => snapshot.name === 'Target B.docx')?.bytes).toEqual(bytesB);
 });
+
+for (const saveAction of ['Save', 'Save as copy']) {
+  test(`Restore keeps the original through failed writes and reload, then retires it after ${saveAction}`, async ({ page, documents, request }, testInfo) => {
+    const name = documents.name('Recovered sample');
+    const text = 'Văn bản khôi phục phải còn sau lần tải lại tiếp theo';
+    await page.goto('/settings/data');
+    await page.evaluate(async ({ name, bytes }) => {
+      const modulePath = '/src/lib/recoveryStore.ts';
+      const recovery: typeof import('../src/lib/recoveryStore') = await import(modulePath);
+      await recovery.saveRecoverySnapshot({
+        sourceKind: 'sample', documentId: null, documentName: name,
+        activeParaId: null, savedAt: new Date().toISOString(), buffer: new Uint8Array(bytes).buffer,
+      });
+    }, { name, bytes: Array.from(await createDocxFixture(text)) });
+    await page.addInitScript(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (value, key) {
+        const request = key === undefined ? put.call(this, value) : put.call(this, value, key);
+        if (this.name === 'recovery-snapshots') {
+          this.transaction.addEventListener('abort', () => {
+            document.documentElement.dataset.recoveryWriteAborted = 'true';
+          }, { once: true });
+          this.transaction.abort();
+        }
+        return request;
+      };
+    });
+    await page.goto('/app');
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(page.locator('.ProseMirror').first()).toContainText('Docx Editor Scroll Demo');
+      if (testInfo.project.name === 'mobile-chromium') {
+        await page.getByRole('button', { name: 'Show document details', exact: true }).click();
+      }
+      const recovery = page.locator('.panel').filter({
+        has: page.getByRole('heading', { name: 'Recovery draft', exact: true }),
+      });
+      await recovery.getByRole('button', { name: 'Restore', exact: true }).click();
+      await expect(page.locator('.ProseMirror').first()).toContainText(text);
+      if (attempt === 0) {
+        await expect(page.getByText('Edited', { exact: true })).toBeVisible();
+        await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+        await expect(page.locator('html')).toHaveAttribute('data-recovery-write-aborted', 'true');
+        page.once('dialog', (dialog) => dialog.accept());
+        await page.reload();
+      }
+    }
+
+    if (testInfo.project.name === 'mobile-chromium') {
+      await page.getByRole('button', { name: 'Close document details', exact: true }).click();
+    }
+    const saveAsCopy = saveAction === 'Save as copy';
+    if (saveAsCopy) {
+      await page.getByRole('button', { name: 'More actions', exact: true }).click();
+    }
+    const save = saveAsCopy
+      ? page.getByRole('menuitem', { name: /^Save as Copy$/i })
+      : page.getByRole('button', { name: 'Save', exact: true });
+    const [response] = await Promise.all([
+      page.waitForResponse((candidate) =>
+        candidate.url().endsWith('/api/documents') && candidate.request().method() === 'POST',
+      ),
+      save.click(),
+    ]);
+    expect(response.status()).toBe(201);
+    const { id } = await response.json() as { id: string };
+    documents.own(id);
+    await expect(page.getByText('Edited', { exact: true })).toBeHidden();
+    const persisted = await request.get(`${API_ORIGIN}/api/documents/${id}/content`);
+    expect(persisted.status()).toBe(200);
+    const zip = await JSZip.loadAsync(await persisted.body());
+    expect(await zip.file('word/document.xml')!.async('string')).toContain(text);
+    await expect.poll(() => page.evaluate(async () => {
+      const modulePath = '/src/lib/recoveryStore.ts';
+      const recovery: typeof import('../src/lib/recoveryStore') = await import(modulePath);
+      return (await recovery.listRecoverySnapshots()).map((draft) => draft.documentName);
+    })).not.toContain(name);
+  });
+}
 
 test('native transaction abort preserves committed bytes; old cleanup cannot delete a newer checkpoint', async ({ page }) => {
   await page.goto('/settings/data');

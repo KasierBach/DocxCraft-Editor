@@ -23,6 +23,19 @@
   animation: modal-slide-up 250ms cubic-bezier(0.175, 0.885, 0.32, 1.275);
 }
 
+.onboarding-dialog {
+  color: var(--nb-text);
+}
+
+.onboarding-dialog:not([open]) {
+  display: none;
+}
+
+.onboarding-dialog::backdrop {
+  background: var(--nb-scrim);
+  backdrop-filter: blur(2px);
+}
+
 .modal-header {
   padding: 20px 24px;
   border-bottom: 3px solid var(--nb-black);
@@ -30,6 +43,7 @@
   align-items: center;
   justify-content: space-between;
   background: var(--nb-blue);
+  color: var(--nb-accent-contrast);
 }
 
 .modal-header h2 {
@@ -48,7 +62,7 @@
   line-height: 1;
   cursor: pointer;
   padding: 0;
-  color: var(--nb-black);
+  color: inherit;
   transition: transform 100ms ease;
 }
 
@@ -113,6 +127,10 @@
   display: flex;
   justify-content: flex-end;
   background: var(--nb-grey-100);
+}
+
+.modal-footer .action-button--primary {
+  color: var(--nb-accent-contrast);
 }
 
 /* Phones: tighter modal chrome and wrapping shortcut rows. */

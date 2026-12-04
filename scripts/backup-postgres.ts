@@ -1,7 +1,13 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+import { resolveAppConfig } from '../server/config.ts';
+import { createDocumentStoreFromConfig } from '../server/storeFactory.ts';
 
 type CommandResult = { stdout: string; stderr: string };
 
@@ -48,27 +54,54 @@ function resolveTool(name: 'pg_dump' | 'psql') {
   return process.platform === 'win32' ? `${name}.exe` : name;
 }
 
-async function main() {
-  const databaseUrl = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
-  if (!databaseUrl) {
-    throw new Error('Set TEST_DATABASE_URL or DATABASE_URL before creating a backup.');
+async function documentSnapshot(databaseUrl: string, blobDir: string, documentId?: string) {
+  const { store, prisma } = createDocumentStoreFromConfig(resolveAppConfig({
+    DOCUMENT_STORE: 'postgres', DATABASE_URL: databaseUrl, BLOB_DIR: blobDir,
+  }));
+  try {
+    const document = await prisma!.document.findFirstOrThrow({
+      where: { id: documentId, deletedAt: null, versionCount: { gte: 2 } },
+      select: { id: true, name: true },
+    });
+    const versions = await store.listDocumentVersions(document.id);
+    const snapshot = [];
+    for (const version of versions) {
+      const { buffer } = await store.readDocumentVersionRecord(document.id, version.id);
+      snapshot.push({ id: version.id, hash: createHash('sha256').update(buffer).digest('hex') });
+    }
+    const latest = await store.readDocument(document.id);
+    return { ...document, versions: snapshot, latestHash: createHash('sha256').update(latest).digest('hex') };
+  } finally {
+    await prisma?.$disconnect();
   }
+}
 
-  const output =
-    readFlag('--output') ??
-    path.join('backups', `docxcraft-${new Date().toISOString().replace(/[:.]/g, '-')}.sql`);
+export async function runPostgresBackup({ databaseUrl, output, blobDir, drill, documentId }: {
+  databaseUrl: string;
+  output: string;
+  blobDir?: string;
+  drill?: boolean;
+  documentId?: string;
+}) {
+  const archivedBlobs = `${output}.blobs`;
+  if (existsSync(output) || (blobDir && existsSync(archivedBlobs))) {
+    throw new Error('Choose a new backup destination.');
+  }
   await mkdir(path.dirname(output), { recursive: true });
-
   await run(resolveTool('pg_dump'), ['--dbname', databaseUrl, '--no-owner', '--no-privileges', '--file', output]);
+  if (blobDir) await cp(blobDir, archivedBlobs, { recursive: true, errorOnExist: true, force: false });
   console.log(`Backup written to ${path.resolve(output)}`);
 
-  if (!process.argv.includes('--drill')) return;
+  if (!drill) return;
 
-  const drillName = `docxcraft_restore_drill_${process.pid}`;
+  const drillName = `docxcraft_restore_drill_${process.pid}_${randomUUID().slice(0, 8)}`;
   const maintenanceUrl = withDatabase(databaseUrl, 'postgres');
   const drillUrl = withDatabase(databaseUrl, drillName);
+  const drillDir = await mkdtemp(path.join(tmpdir(), 'docxcraft-restore-'));
+  let databaseCreated = false;
 
   try {
+    const expected = blobDir ? await documentSnapshot(databaseUrl, blobDir, documentId) : null;
     await run(resolveTool('psql'), [
       '--dbname',
       maintenanceUrl,
@@ -78,6 +111,7 @@ async function main() {
       '--command',
       `CREATE DATABASE "${drillName}"`,
     ]);
+    databaseCreated = true;
     await run(resolveTool('psql'), [
       '--dbname',
       drillUrl,
@@ -97,22 +131,50 @@ async function main() {
       '--command',
       'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = \'public\'',
     ]);
-    console.log(`Restore drill passed: ${result.stdout.trim()} public tables restored.`);
+    const tables = Number(result.stdout.trim());
+    if (!Number.isInteger(tables) || tables <= 0) throw new Error('No tables were restored.');
+    if (expected) {
+      const restoredBlobs = path.join(drillDir, 'blobs');
+      await cp(archivedBlobs, restoredBlobs, { recursive: true, errorOnExist: true, force: false });
+      const restored = await documentSnapshot(drillUrl, restoredBlobs, expected.id);
+      if (JSON.stringify(restored) !== JSON.stringify(expected)) {
+        throw new Error('Restored document or version bytes differ from the original snapshot.');
+      }
+      console.log(`Restore drill passed: ${tables} public tables, current DOCX, and ${restored.versions.length} matching version files.`);
+    } else {
+      console.log(`Restore drill passed: ${tables} public tables restored.`);
+    }
   } finally {
-    await run(resolveTool('psql'), [
-      '--dbname',
-      maintenanceUrl,
-      '--no-psqlrc',
-      '--set',
-      'ON_ERROR_STOP=1',
-      '--command',
-      `DROP DATABASE IF EXISTS "${drillName}"`,
-    ]).catch((error) => console.error(`Could not remove drill database: ${error.message}`));
-    await rm(output, { force: true });
+    try {
+      if (databaseCreated) {
+        await run(resolveTool('psql'), [
+          '--dbname', maintenanceUrl, '--no-psqlrc', '--set', 'ON_ERROR_STOP=1',
+          '--command', `DROP DATABASE "${drillName}" WITH (FORCE)`,
+        ]);
+      }
+    } finally {
+      await rm(drillDir, { recursive: true, force: true });
+    }
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
-});
+async function main() {
+  const databaseUrl = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+  if (!databaseUrl) throw new Error('Set TEST_DATABASE_URL or DATABASE_URL before creating a backup.');
+  const output = readFlag('--output') ??
+    path.join('backups', `docxcraft-${new Date().toISOString().replace(/[:.]/g, '-')}.sql`);
+  await runPostgresBackup({
+    databaseUrl,
+    output,
+    blobDir: readFlag('--blob-dir'),
+    drill: process.argv.includes('--drill'),
+    documentId: readFlag('--document-id'),
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}
