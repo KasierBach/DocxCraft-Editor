@@ -21,7 +21,7 @@ async function expectSupplementaryParts(zip: JSZip, document: string) {
 }
 
 for (const fixture of DOCX_CORPUS) {
-  test(`F02/F11: ${fixture.name} survives actual SDK save, export and reimport`, async ({ page, request, documents }) => {
+  test(`F02/F11: ${fixture.name} survives actual SDK save, export and reimport`, async ({ page, request, documents, browserName }) => {
     const name = documents.name(fixture.name);
     await page.goto('/app');
     const supplementaryParts = 'supplementaryParts' in fixture;
@@ -60,7 +60,16 @@ for (const fixture of DOCX_CORPUS) {
 
     await page.evaluate(() => {
       const original = URL.createObjectURL;
-      Object.assign(window, { restoreCorpusDownloadObserver: () => { URL.createObjectURL = original; } });
+      const recordFilename = (event: MouseEvent) => {
+        if (event.target instanceof HTMLAnchorElement && event.target.protocol === 'blob:') {
+          Object.assign(window, { corpusDownloadFilename: event.target.download });
+        }
+      };
+      document.addEventListener('click', recordFilename, true);
+      Object.assign(window, { restoreCorpusDownloadObserver: () => {
+        URL.createObjectURL = original;
+        document.removeEventListener('click', recordFilename, true);
+      } });
       URL.createObjectURL = (blob) => {
         if (blob instanceof Blob) Object.assign(window, { corpusDownloadMime: blob.type });
         return original(blob);
@@ -74,8 +83,16 @@ for (const fixture of DOCX_CORPUS) {
           await page.getByRole('menuitem', { name: 'Export .docx', exact: true }).click();
         })(),
       ]);
-      expect(download.suggestedFilename()).toBe(name);
-      expect(await page.evaluate(() => (window as unknown as { corpusDownloadMime?: string }).corpusDownloadMime)).toBe(MIME);
+      const appDownload = await page.evaluate(() => {
+        const observed = window as unknown as { corpusDownloadFilename?: string; corpusDownloadMime?: string };
+        return { filename: observed.corpusDownloadFilename, mime: observed.corpusDownloadMime };
+      });
+      expect(appDownload).toEqual({ filename: name, mime: MIME });
+      // WebKit on Linux may replace spaces after the browser receives the download name.
+      const browserFilenames = browserName === 'webkit' && process.platform === 'linux'
+        ? [name, name.replaceAll(' ', '_')]
+        : [name];
+      expect(browserFilenames).toContain(download.suggestedFilename());
       const filePath = await download.path();
       expect(filePath).not.toBeNull();
       const exported = await readFile(filePath!);
