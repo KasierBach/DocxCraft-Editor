@@ -81,11 +81,11 @@ function createGoogleProvider({ clientId, clientSecret }: OAuthClientConfig): OA
 
 /** GitHub via plain OAuth2 (no OIDC); email is resolved through /user/emails. */
 function createGitHubProvider({ clientId, clientSecret }: OAuthClientConfig): OAuthProvider {
-  const exchangeCode = async (code: string) => {
+  const exchangeCode = async (code: string, redirectUri: string) => {
     const response = await fetch('https://github.com/login/oauth/access_token', {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code, redirect_uri: redirectUri }),
     });
     const body = (await response.json()) as { access_token?: string };
     if (!body.access_token) {
@@ -97,15 +97,16 @@ function createGitHubProvider({ clientId, clientSecret }: OAuthClientConfig): OA
   return {
     id: 'github',
     label: 'GitHub',
-    async createAuthorization() {
+    async createAuthorization(redirectUri) {
       const state = randomBytes(16).toString('hex');
       const url = new URL('https://github.com/login/oauth/authorize');
       url.searchParams.set('client_id', clientId);
+      url.searchParams.set('redirect_uri', redirectUri);
       url.searchParams.set('scope', 'read:user user:email');
       url.searchParams.set('state', state);
       return { url: url.href, state };
     },
-    async completeAuthorization({ query, state }) {
+    async completeAuthorization({ redirectUri, query, state }) {
       if (!query.code) {
         throw new Error('GitHub did not return an authorization code.');
       }
@@ -113,7 +114,7 @@ function createGitHubProvider({ clientId, clientSecret }: OAuthClientConfig): OA
         throw new Error('GitHub OAuth state did not match.');
       }
 
-      const accessToken = await exchangeCode(query.code);
+      const accessToken = await exchangeCode(query.code, redirectUri);
       const headers = {
         authorization: `Bearer ${accessToken}`,
         accept: 'application/vnd.github+json',

@@ -109,12 +109,13 @@ describe('GitHub provider', () => {
     vi.restoreAllMocks();
   });
 
-  it('builds an authorization URL carrying the client id and a random state', async () => {
+  it('builds an authorization URL carrying the client id, callback, and a random state', async () => {
     const authorization = await githubProvider().createAuthorization('https://app.example/cb');
 
     const url = new URL(authorization.url);
     expect(url.origin + url.pathname).toBe('https://github.com/login/oauth/authorize');
     expect(url.searchParams.get('client_id')).toBe('client-1');
+    expect(url.searchParams.get('redirect_uri')).toBe('https://app.example/cb');
     expect(url.searchParams.get('scope')).toBe('read:user user:email');
     expect(authorization.state).toMatch(/^[0-9a-f]{32}$/);
     expect(url.searchParams.get('state')).toBe(authorization.state);
@@ -171,6 +172,12 @@ describe('GitHub provider', () => {
       name: 'Mona Lisa',
       avatarUrl: 'https://avatars.example/mona.png',
     });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://github.com/login/oauth/access_token',
+      expect.objectContaining({
+        body: expect.stringContaining('"redirect_uri":"https://app.example/cb"'),
+      }),
+    );
     expect(fetchSpy).toHaveBeenCalledWith(
       'https://api.github.com/user/emails',
       expect.anything(),
